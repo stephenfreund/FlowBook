@@ -1481,8 +1481,11 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 # Extract timeout from code directive or cell_meta
                 code, timeout = self._extract_timeout(code, cell_meta)
 
-                # Skip Reproducibility for empty code or pure magic
-                if not code.strip() or self._is_pure_magic(code):
+                # Skip Reproducibility for empty code, comment-only cells, shell
+                # (!) lines and allow-listed state-free magics. Any other magic
+                # (e.g. %time x.append(1), %run script.py) can change the
+                # namespace, so it runs through the checkpoint/diff path below.
+                if not code.strip() or self._is_untracked_magic_cell(code):
                     return await self._execute_without_enforcer(
                         code,
                         silent,
@@ -1885,6 +1888,57 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 )
                 log(message)
                 self._display.display_icon_and_text("\u26a0\ufe0f", message)
+
+    # IPython line magics that cannot change the user namespace (display,
+    # configuration, introspection, package installation). A magic-only cell is
+    # exempt from reproducibility tracking only if every magic in it is listed
+    # here or is one of FlowBook's own control magics; anything else (%time,
+    # %timeit, %prun, %run, %store, %reset, %xdel, %aimport, %env, %cd, ...)
+    # runs through the normal checkpoint/diff path.
+    _STATE_FREE_MAGICS = frozenset({
+        "matplotlib", "config", "load_ext", "reload_ext", "unload_ext",
+        "autoreload", "pwd", "who", "whos", "who_ls", "lsmagic", "magic",
+        "quickref", "history", "hist", "pip", "conda", "mamba", "micromamba",
+        "pinfo", "pinfo2", "psearch", "pdoc", "pdef", "psource", "pfile",
+        "colors", "xmode", "precision", "automagic", "autocall", "autosave",
+        "page", "dirs", "dhist", "load",
+    })
+
+    def _own_magic_names(self) -> frozenset:
+        """Names of the line magics FlowBook itself registers (control magics)."""
+        names = set(self.magics.get("line", {}))
+        manager = getattr(self.shell, "magics_manager", None)
+        if manager is not None:
+            from flowbook.kernel_support.fs_magics import FileSystemMagics
+            for name, fn in manager.magics.get("line", {}).items():
+                if isinstance(getattr(fn, "__self__", None), FileSystemMagics):
+                    names.add(name)
+        return frozenset(names)
+
+    def _is_untracked_magic_cell(self, code: str) -> bool:
+        """True if the cell may skip reproducibility tracking.
+
+        Every non-blank line must be a comment, a shell (!) line, or a line
+        magic in _STATE_FREE_MAGICS / FlowBook's own magics. Cell magics (%%)
+        and all other line magics can execute code that changes the namespace,
+        so such cells are tracked like ordinary code.
+        """
+        if "__flowbook_force_checkpoint__" in code:
+            return False
+        allowed = None
+        for raw in code.strip().split("\n"):
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("!"):
+                continue
+            if line.startswith("%") and not line.startswith("%%"):
+                parts = line[1:].split(None, 1)
+                name = parts[0] if parts else ""
+                if allowed is None:
+                    allowed = self._STATE_FREE_MAGICS | self._own_magic_names()
+                if name in allowed:
+                    continue
+            return False
+        return True
 
     async def _execute_without_enforcer(
         self,
