@@ -119,6 +119,7 @@ import json
 import os
 import platform
 import random
+import re
 import subprocess
 import sys
 import time
@@ -316,7 +317,8 @@ class RerunOverheadMeasurement:
       "state_changing"  some location changed (changed_locs non-empty),
       "violating"       a rerun-consistency predicate failed (the harness runs
                         with continue_after_violation on, so it was kept),
-      "error"           the cell raised or timed out,
+      "error"           the cell raised or timed out (error holds the
+                        exception's last line, e.g. "ValueError: ..."),
       "empty"           the cell has no code.
     mode "simulated": %measure_rerun_overhead (checkpoint + diff + simulated
     conflict checks against the unchanged namespace; the cell is NOT run).
@@ -334,6 +336,7 @@ class RerunOverheadMeasurement:
     outcome: str = ""
     changed_locs: List[Any] = field(default_factory=list)
     violations: List[str] = field(default_factory=list)
+    error: Optional[str] = None
 
 
 @dataclass
@@ -2477,6 +2480,14 @@ def _classify_rerun(timing: Dict[str, Any]) -> str:
     return "unchanged"
 
 
+def _rerun_error_summary(error: Optional[str]) -> Optional[str]:
+    """Last non-blank line of an error traceback, without ANSI colors."""
+    if not error:
+        return None
+    lines = [l for l in re.sub(r"\x1b\[[0-9;]*m", "", error).splitlines() if l.strip()]
+    return lines[-1].strip() if lines else None
+
+
 def _measure_real_reruns(
     kernel_client: BlockingKernelClient,
     code_cells: List[dict],
@@ -2522,9 +2533,11 @@ def _measure_real_reruns(
                 outcome=outcome,
                 changed_locs=timing.get("changed_locs", []),
                 violations=[pv.get("predicate", "unknown") for pv in timing.get("predicate_violations", [])],
+                error=_rerun_error_summary(timing.get("error")) if outcome == "error" else None,
             ))
             log(f"    Checkpoint: {state_ms:.1f}ms, Check: {check_ms:.1f}ms, "
-                f"Code: {timing.get('code_duration_ms') or 0.0:.1f}ms, Outcome: {outcome}")
+                f"Code: {timing.get('code_duration_ms') or 0.0:.1f}ms, Outcome: {outcome}"
+                + (f" ({result.measurements[-1].error})" if outcome == "error" else ""))
     return result
 
 
@@ -2962,6 +2975,7 @@ class CompareBaselineCommand(NotebookCommand):
                                 "outcome": m.outcome,
                                 "changed_locs": m.changed_locs,
                                 "violations": m.violations,
+                                "error": m.error,
                             }
                             for m in rerun_overhead.measurements
                         ],

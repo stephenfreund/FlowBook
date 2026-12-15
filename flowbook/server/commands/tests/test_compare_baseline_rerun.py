@@ -181,6 +181,27 @@ class TestRealRerunMode:
         assert _classify_rerun({**ok, "error": "Traceback"}) == "error"
         assert _classify_rerun({**ok, "state_duration_ms": None, "error": "Timeout"}) == "error"
 
+    def test_error_outcome_records_exception(self):
+        from flowbook.server.commands.compare_baseline import _measure_real_reruns
+
+        tb = ("\x1b[0;31m---------------------------------------------------------------\x1b[0m\n"
+              "\x1b[0;31mValueError\x1b[0m: columns overlap but no suffix specified\n")
+        timings = [
+            {"state_duration_ms": None, "check_duration_ms": None, "code_duration_ms": 0.0,
+             "error": tb, "predicate_violations": []},
+            {"state_duration_ms": 2.0, "check_duration_ms": 1.0, "code_duration_ms": 1.0,
+             "error": None, "predicate_violations": [], "changed_locs": []},
+        ]
+        result = RerunOverheadResult(rerun_n=1, quartile_indices=[0, 1], mode="real")
+        cells = [{"id": "a", "source": "df = df.join(f)"}, {"id": "b", "source": "print(df)"}]
+        with patch("flowbook.server.commands.compare_baseline.execute_cell_flowbook",
+                   side_effect=timings):
+            _measure_real_reruns(MagicMock(), cells, [0, 1], 1, 60.0, result)
+        err, ok = result.measurements
+        assert err.outcome == "error"
+        assert err.error == "ValueError: columns overlap but no suffix specified"
+        assert ok.outcome == "unchanged" and ok.error is None
+
     def test_unknown_mode_rejected(self):
         import pytest
 
