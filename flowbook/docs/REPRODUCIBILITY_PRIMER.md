@@ -28,6 +28,22 @@ the value it read was later overwritten). Stale cells need to be re-run to
 restore confidence; they are a _symptom_ of an unresolved dependency, not a
 violation in themselves.
 
+**What the guarantee covers.** FlowBook checkpoints and diffs the notebook's
+namespace: every variable and everything reachable from it, including the
+default arguments and closure cells of functions defined in the notebook. State
+held elsewhere is assumed not to change between cells, and changes to it go
+undetected:
+
+- mutable class attributes (`Config.threshold = 1`);
+- library-global settings (`pd.set_option(...)`, `np.set_printoptions(...)`);
+- global random-number generators (`np.random.*`, `random.*` without an
+  explicit, seeded generator object) — seed them, or pass a
+  `np.random.default_rng(seed)` generator held in a variable;
+- globals of imported modules (`mymodule.counter += 1`), including state that
+  library functions keep in their own closures.
+
+`%diagnostic` cells are untracked by design and are excluded from the guarantee.
+
 ## The Four Validity Predicates
 
 Let R_i and W_i denote the read and write sets of cell i.

@@ -15,7 +15,8 @@ the MCP server would (FlowbookKernelClient: cell_id + cell order per execute,
 Known limitations are strict xfails (they flag the day they start passing):
 mutable class attributes are not checkpointed, and %diagnostic cells may
 change state that other cells read (excluded from the guarantee, paper §4.6).
-"Probe" xfails mark state outside the supported model found by this suite.
+State outside the notebook namespace (library-global settings, global RNGs,
+imported modules' globals) is a stated limitation and also a strict xfail.
 """
 
 import os
@@ -256,12 +257,14 @@ def test_diagnostic_cell_mutation(notebook):
 
 
 # ---------------------------------------------------------------------------
-# Probes: state possibly outside the supported model
+# State outside the notebook namespace (stated limitations, strict xfail)
 # ---------------------------------------------------------------------------
-# Each probe ends all-clean only if FlowBook accepted every step; the oracle
-# then checks the guarantee. xfail(strict) = confirmed hole (see report).
+# Each scenario runs A, B, C, B. FlowBook accepts every step and ends
+# all-clean, yet the outputs differ from a fresh run: the state lives outside
+# what FlowBook checkpoints (library-global settings, global RNGs, imported
+# modules' globals). These are stated assumptions, like class attributes.
 
-PROBES = {
+LIMITATIONS = {
     "pandas-option": {
         "A": "import pandas as pd\npd.set_option('display.max_rows', 10)",
         "B": "print(pd.get_option('display.max_rows'))",
@@ -277,16 +280,6 @@ PROBES = {
         "B": "print(random.random())",
         "C": "_ = random.random()",
     },
-    "function-default": {
-        "A": "def f(acc=[]):\n    acc.append(1)\n    return len(acc)",
-        "B": "print(f())",
-        "C": "print('noop')",
-    },
-    "closure-cell": {
-        "A": "def make():\n    c = [0]\n    def inc():\n        c[0] += 1\n        return c[0]\n    return inc\ninc = make()",
-        "B": "print(inc())",
-        "C": "print('noop')",
-    },
     "imported-module-global": {
         "A": "import probe_mod",
         "B": "print(probe_mod.VAL)",
@@ -295,18 +288,56 @@ PROBES = {
 }
 
 
-@pytest.mark.parametrize("name", sorted(PROBES))
-def test_probe(notebook, tmp_path, monkeypatch, name):
+def _run_abcb(notebook, tmp_path, monkeypatch, cells):
     (tmp_path / "probe_mod.py").write_text("VAL = 0\n")
     monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
-    s = notebook(PROBES[name])
+    s = notebook(cells)
     for cid in ["A", "B", "C", "B"]:
         s.run(cid)
-    if not s.all_clean():
-        return                                   # FlowBook flagged something: guarantee not claimed
-    if any(rejected(s, c) for c in s.order):
-        return
-    fresh = fresh_outputs(notebook, s.cells)
-    if s.outputs != fresh:
-        pytest.xfail(f"probe '{name}': all clean but outputs differ from a fresh run: "
-                     f"{s.outputs} vs {fresh}")
+    return s
+
+
+@pytest.mark.xfail(strict=True, reason="limitation: library-global settings, global RNGs and "
+                                       "imported modules' globals are not checkpointed")
+@pytest.mark.parametrize("name", sorted(LIMITATIONS))
+def test_state_outside_namespace(notebook, tmp_path, monkeypatch, name):
+    s = _run_abcb(notebook, tmp_path, monkeypatch, LIMITATIONS[name])
+    if not s.all_clean() or any(rejected(s, c) for c in s.order):
+        return                                   # FlowBook flagged it: guarantee not claimed
+    assert_output_consistent(notebook, s)
+
+
+# ---------------------------------------------------------------------------
+# State held by notebook-defined functions (defaults, closure cells)
+# ---------------------------------------------------------------------------
+# Calling f() in B changes f's default list / closure cell without rebinding
+# anything. FlowBook must reject B (unrecoverable mutation of f), so it never
+# ends all-clean with B's output differing from a fresh run.
+
+FUNCTION_STATE = {
+    "mutable-default": {
+        "A": "def f(acc=[]):\n    acc.append(1)\n    return len(acc)",
+        "B": "print(f())",
+        "C": "print('noop')",
+    },
+    "closure-item": {
+        "A": "def make():\n    c = [0]\n    def inc():\n        c[0] += 1\n        return c[0]\n"
+             "    return inc\ninc = make()",
+        "B": "print(inc())",
+        "C": "print('noop')",
+    },
+    "closure-nonlocal": {
+        "A": "def make():\n    n = 0\n    def inc():\n        nonlocal n\n        n += 1\n"
+             "        return n\n    return inc\ninc = make()",
+        "B": "print(inc())",
+        "C": "print('noop')",
+    },
+}
+
+
+@pytest.mark.parametrize("name", sorted(FUNCTION_STATE))
+def test_function_state_mutation(notebook, tmp_path, monkeypatch, name):
+    s = _run_abcb(notebook, tmp_path, monkeypatch, FUNCTION_STATE[name])
+    assert rejected(s, "B") or not s.all_clean()
+    if s.all_clean():
+        assert_output_consistent(notebook, s)

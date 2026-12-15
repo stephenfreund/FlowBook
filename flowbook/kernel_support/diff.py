@@ -157,6 +157,7 @@ Column-level comparison:
     >>> # Only compares 'price' column, ignores other columns
 """
 
+import types
 import numpy as np
 import pandas as pd
 from pandas.api.types import infer_dtype
@@ -573,6 +574,10 @@ def _get_value_shape_info(val: Any) -> str:
 
 
 # Profiling stats accumulator (reset per diff() call)
+
+# Marks an empty closure cell (a free variable not yet assigned).
+_EMPTY_CELL = object()
+
 class DiffProfileStats:
     """Accumulates per-type timing statistics for diff profiling."""
 
@@ -1906,8 +1911,10 @@ class Diff:
         """
         Compare callables.
         - For type objects (classes): compare by identity
-        - For functions: ignore differences (redefinitions are common)
         - For bound methods: compare __func__ and __self__
+        - For plain functions: compare the state of the same notebook-defined
+          function (defaults, closure cells; see _compare_function_state);
+          other differences are ignored (redefinitions are common)
         """
         # Check if both are type objects (classes)
         if isinstance(val_a, type) and isinstance(val_b, type):
@@ -1948,9 +1955,62 @@ class Diff:
                 value2=val_b,
                 message=f"Callable type mismatch at {path}: bound method vs function",
             )
+        elif isinstance(val_a, types.FunctionType) and isinstance(val_b, types.FunctionType):
+            return self._compare_function_state(val_a, val_b, path)
         else:
-            # ignore function/callable mismatch
+            # ignore other callable differences (redefinitions are common)
             return None
+
+    def _compare_function_state(
+        self, val_a: types.FunctionType, val_b: types.FunctionType, path: str
+    ) -> Optional[DiffNode]:
+        """Compare the state a notebook-defined function carries between runs.
+
+        A function holds mutable state in its default arguments
+        (__defaults__, __kwdefaults__) and its closure cells; calling it can
+        change that state without rebinding any variable (``def f(acc=[])``,
+        ``nonlocal n``). The checkpoint deep-copies both (see
+        deepcopy._deepcopy_function), so they are compared here.
+
+        Only the same function is compared: both sides share __code__ (the
+        checkpoint copy keeps the original's code object), and it was defined
+        in the notebook (__module__ == "__main__"). A redefinition has a new
+        code object and is a tracked rebinding; state held by library
+        functions is out of scope, like other module-level state.
+        """
+        if val_a.__code__ is not val_b.__code__ or val_a.__module__ != "__main__":
+            return None
+        diffs: Dict[str, DiffNode] = {}
+        d = self._compare_values(val_a.__defaults__, val_b.__defaults__, f"{path}.__defaults__")
+        if d:
+            diffs[".__defaults__"] = d
+        d = self._compare_values(val_a.__kwdefaults__, val_b.__kwdefaults__, f"{path}.__kwdefaults__")
+        if d:
+            diffs[".__kwdefaults__"] = d
+        cells_a = val_a.__closure__ or ()
+        cells_b = val_b.__closure__ or ()
+        for name, cell_a, cell_b in zip(val_a.__code__.co_freevars, cells_a, cells_b):
+            if cell_a is cell_b:
+                continue
+            try:
+                content_a = cell_a.cell_contents
+            except ValueError:
+                content_a = _EMPTY_CELL
+            try:
+                content_b = cell_b.cell_contents
+            except ValueError:
+                content_b = _EMPTY_CELL
+            if content_a is _EMPTY_CELL or content_b is _EMPTY_CELL:
+                if content_a is not content_b:
+                    diffs[f".<closure {name}>"] = ValueComparison(
+                        status="different", value1=None, value2=None,
+                        message=f"Closure cell {name!r} of {path} was set or cleared",
+                    )
+                continue
+            d = self._compare_values(content_a, content_b, f"{path}.<closure {name}>")
+            if d:
+                diffs[f".<closure {name}>"] = d
+        return CompoundDiff(source_type="callable", children=diffs) if diffs else None
 
     def _compare_ndarray(
         self, val_a: np.ndarray, val_b: np.ndarray, path: str
