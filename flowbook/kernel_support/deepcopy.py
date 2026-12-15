@@ -165,16 +165,16 @@ How It Works
 ------------
 1. When a large container is first checkpointed:
    - Check if all elements/values are primitive types (O(n) type checks)
-   - If yes, compute content hash for change detection
-   - Create shallow copy (or return original for tuples)
-   - Cache: (original_ref, cached_copy, content_hash, length)
+   - If yes, create shallow copy (or return original for tuples)
+   - Cache: (original_ref, cached_copy, length)
    - Track copy in _primitive_*_copies dict for O(1) lookup
 
 2. On subsequent checkpoints (cache-first optimization):
    - Check cache by id FIRST (O(1)) before any O(n) operations
    - If found, verify identity and length (O(1) fast rejection)
-   - Only then compute hash to verify content unchanged (O(n))
-   - If hash matches → reuse cached copy (cache hit)
+   - Only then verify content unchanged with an exact identity check
+     against the cached copy (O(n), see _same_list)
+   - If unchanged → reuse cached copy (cache hit)
    - If not in cache → check primitives and create new entry
 
 3. Alias traversal optimization (checkpoint.py):
@@ -184,15 +184,18 @@ How It Works
 
 4. Diff optimization (diff.py):
    - are_primitive_containers_equal(a, b) checks if two containers match via cache
-   - If original and its cached copy are being compared, skip element-wise diff
-   - Enables O(1) equality check for unchanged large containers
+   - If original and its cached copy are being compared and the original is
+     unchanged (identity check), skip the element-wise diff
 
-Content Hash Computation
-------------------------
-- list: hash(tuple(lst))
-- set: hash(frozenset(s))
-- dict: hash(tuple(sorted(d.items())))
-- tuple: _tuple_has_only_primitives() check (no hash needed)
+Change Detection
+----------------
+No hashes are stored or compared: hash equality is not state equality
+(hash(-1) == hash(-2), hash(1) == hash(1.0)). Instead the live original is
+compared with its cached shallow copy slot by slot with ``is``
+(_same_list / _same_set / _same_dict). Sets may miss (set.copy() does not
+always preserve iteration order); a miss only costs a fresh copy or a full
+comparison, never a wrong answer.
+- tuple: _tuple_has_only_primitives() check (tuples are immutable)
 
 Primitive Types
 ---------------
@@ -214,10 +217,10 @@ Performance Characteristics
 ---------------------------
 - Threshold: _LARGE_LIST_THRESHOLD = 1000 elements
 - Eligibility check: O(n) with very low constant (type(x) in set)
-- First checkpoint: O(n) type check + O(n) hash + O(n) copy
-- Subsequent unchanged: O(n) hash only (copy is skipped)
+- First checkpoint: O(n) type check + O(n) copy
+- Subsequent unchanged: O(n) identity check only (copy is skipped)
 - Alias traversal on copies: O(1) dict lookup
-- Alias traversal on originals: O(1) cache lookup + O(n) hash
+- Alias traversal on originals: O(1) cache lookup + O(n) identity check
 
 API
 ---
@@ -255,6 +258,7 @@ Shared references preserved:
 from __future__ import annotations
 
 import datetime
+import operator
 import decimal
 import os
 import types
@@ -289,8 +293,8 @@ from typing import Dict, Tuple
 
 # Threshold for "large" list optimization (number of elements).
 # Lists smaller than this use standard deep copy without caching.
-# Rationale: At 1000 elements, hash cost (~0.1ms) is negligible compared
-# to deep copy cost (~1-10ms), and the cache lookup overhead is justified.
+# Rationale: At 1000 elements, the identity check (~0.02ms) is negligible
+# compared to deep copy cost, and the cache lookup overhead is justified.
 _LARGE_LIST_THRESHOLD = 1000
 
 # Maximum number of containers to cache (per type) to prevent unbounded memory growth.
@@ -312,9 +316,46 @@ _PRIMITIVE_IMMUTABLE_TYPES = frozenset({
 })
 
 # =============================================================================
+# Exact "unchanged since copied" checks
+# =============================================================================
+# A cached copy is a shallow ``x.copy()`` of a container holding only immutable
+# primitives, so it holds the very same element objects as the original did at
+# copy time. Any later write to the original replaces some slot's object, so
+# "every slot is the identical object" is an exact, type-strict test that the
+# original is unchanged: it cannot be fooled by hash collisions
+# (hash(-1) == hash(-2)) or by cross-type equality (1 == 1.0 == True,
+# 0.0 == -0.0), unlike hash or == comparison.
+#
+# Sets and dicts are compared in iteration order. dict.copy() preserves
+# insertion order, so an unchanged dict always passes. set.copy() does not
+# always reproduce the original's iteration order (e.g. for str elements); then
+# the test fails and callers fall back to a full copy / full comparison, which
+# is slower but still correct. The test never reports a changed container as
+# unchanged.
+
+def _same_list(live: list, copy: list) -> bool:
+    """True iff ``live`` holds exactly the objects of ``copy``, slot by slot."""
+    return len(live) == len(copy) and all(map(operator.is_, live, copy))
+
+
+def _same_set(live: set, copy: set) -> bool:
+    """True iff ``live`` and ``copy`` iterate over identical objects (exact; may miss)."""
+    return len(live) == len(copy) and all(map(operator.is_, live, copy))
+
+
+def _same_dict(live: dict, copy: dict) -> bool:
+    """True iff ``live`` has exactly the key and value objects of ``copy``, in order."""
+    return (
+        len(live) == len(copy)
+        and all(map(operator.is_, live.keys(), copy.keys()))
+        and all(map(operator.is_, live.values(), copy.values()))
+    )
+
+
+# =============================================================================
 # List caching
 # =============================================================================
-# Cache structure: id(original) -> (original_ref, cached_copy, content_hash)
+# Cache structure: id(original) -> (original_ref, cached_copy, length)
 _large_list_cache: Dict[int, Tuple[list, list, int]] = {}
 # Dict mapping id(copy) -> copy for recognizing copies during alias traversal
 _primitive_list_copies: Dict[int, list] = {}
@@ -322,8 +363,7 @@ _primitive_list_copies: Dict[int, list] = {}
 # =============================================================================
 # Set caching
 # =============================================================================
-# Cache structure: id(original) -> (original_ref, cached_copy, content_hash)
-# content_hash computed via hash(frozenset(s))
+# Cache structure: id(original) -> (original_ref, cached_copy, length)
 _large_set_cache: Dict[int, Tuple[set, set, int]] = {}
 # Dict mapping id(copy) -> copy for recognizing copies during alias traversal
 _primitive_set_copies: Dict[int, set] = {}
@@ -331,8 +371,7 @@ _primitive_set_copies: Dict[int, set] = {}
 # =============================================================================
 # Dict caching
 # =============================================================================
-# Cache structure: id(original) -> (original_ref, cached_copy, content_hash)
-# content_hash computed via hash(tuple(sorted(d.items())))
+# Cache structure: id(original) -> (original_ref, cached_copy, length)
 _large_dict_cache: Dict[int, Tuple[dict, dict, int]] = {}
 # Dict mapping id(copy) -> copy for recognizing copies during alias traversal
 _primitive_dict_copies: Dict[int, dict] = {}
@@ -468,14 +507,14 @@ def get_cached_object_ids() -> set:
     """
     cached_ids = set()
 
-    # Large container caches store tuples of (copy, original, ...)
-    for _, (cached_copy, _, _, _) in _large_list_cache.items():
+    # Large container caches store tuples of (original, copy, length)
+    for _, (_, cached_copy, _) in _large_list_cache.items():
         cached_ids.add(id(cached_copy))
 
-    for _, (cached_copy, _, _, _) in _large_set_cache.items():
+    for _, (_, cached_copy, _) in _large_set_cache.items():
         cached_ids.add(id(cached_copy))
 
-    for _, (cached_copy, _, _, _) in _large_dict_cache.items():
+    for _, (_, cached_copy, _) in _large_dict_cache.items():
         cached_ids.add(id(cached_copy))
 
     for _, (cached_copy, _, _, _) in _ndarray_cache.items():
@@ -513,13 +552,13 @@ def get_cached_objects_size() -> int:
     total = 0
 
     # Large container caches
-    for _, (cached_copy, _, _, _) in _large_list_cache.items():
+    for _, (_, cached_copy, _) in _large_list_cache.items():
         total += sizer.sizeof(cached_copy)
 
-    for _, (cached_copy, _, _, _) in _large_set_cache.items():
+    for _, (_, cached_copy, _) in _large_set_cache.items():
         total += sizer.sizeof(cached_copy)
 
-    for _, (cached_copy, _, _, _) in _large_dict_cache.items():
+    for _, (_, cached_copy, _) in _large_dict_cache.items():
         total += sizer.sizeof(cached_copy)
 
     for _, (cached_copy, _, _, _) in _ndarray_cache.items():
@@ -552,7 +591,7 @@ def _prune_list_cache() -> None:
     This is called automatically when the cache grows too large.
     """
     stale_ids = []
-    for lst_id, (cached_list, _, _, _) in _large_list_cache.items():
+    for lst_id, (cached_list, _, _) in _large_list_cache.items():
         # If the reference's current id doesn't match the key, the original
         # list was GC'd and the id was reused for a different object
         if id(cached_list) != lst_id:
@@ -730,7 +769,8 @@ def is_primitive_container(obj) -> bool:
 
     For lists, sets, dicts:
     - Checks the copies dict first (O(1) - for checkpoint copies)
-    - Then checks the main cache with length check before expensive hash
+    - Then checks the main cache: length check, then an exact identity check
+      against the cached copy (see _same_list)
 
     For tuples:
     - No caching needed (tuples are immutable)
@@ -751,14 +791,11 @@ def is_primitive_container(obj) -> bool:
                 return True
             del _primitive_list_copies[obj_id]
 
-        # Check main cache for original (with length check before hash)
+        # Check main cache for original (length check, then identity check)
         if obj_id in _large_list_cache:
-            cached, cached_copy, cached_hash, cached_len = _large_list_cache[obj_id]
+            cached, cached_copy, cached_len = _large_list_cache[obj_id]
             if cached is obj and len(obj) == cached_len:
-                try:
-                    return hash(tuple(obj)) == cached_hash
-                except TypeError:
-                    pass
+                return _same_list(obj, cached_copy)
         return False
 
     elif isinstance(obj, set):
@@ -768,14 +805,11 @@ def is_primitive_container(obj) -> bool:
                 return True
             del _primitive_set_copies[obj_id]
 
-        # Check main cache for original (with length check before hash)
+        # Check main cache for original (length check, then identity check)
         if obj_id in _large_set_cache:
-            cached, cached_copy, cached_hash, cached_len = _large_set_cache[obj_id]
+            cached, cached_copy, cached_len = _large_set_cache[obj_id]
             if cached is obj and len(obj) == cached_len:
-                try:
-                    return hash(frozenset(obj)) == cached_hash
-                except TypeError:
-                    pass
+                return _same_set(obj, cached_copy)
         return False
 
     elif isinstance(obj, dict):
@@ -785,14 +819,11 @@ def is_primitive_container(obj) -> bool:
                 return True
             del _primitive_dict_copies[obj_id]
 
-        # Check main cache for original (with length check before hash)
+        # Check main cache for original (length check, then identity check)
         if obj_id in _large_dict_cache:
-            cached, cached_copy, cached_hash, cached_len = _large_dict_cache[obj_id]
+            cached, cached_copy, cached_len = _large_dict_cache[obj_id]
             if cached is obj and len(obj) == cached_len:
-                try:
-                    return hash(tuple(sorted(obj.items()))) == cached_hash
-                except TypeError:
-                    pass
+                return _same_dict(obj, cached_copy)
         return False
 
     elif isinstance(obj, tuple):
@@ -816,142 +847,39 @@ def are_primitive_containers_equal(a, b) -> bool:
     Check if two containers are equal via the primitive container cache.
 
     Used by diff.py to short-circuit comparison of large primitive containers.
-    If one is an original in the cache and the other is its copy (or vice versa),
-    and the content hash still matches, they must be equal.
-
-    This avoids O(n) element-by-element comparison for large primitive lists/sets/dicts.
+    Returns True only when one argument is a cached original and the other is
+    its current cached copy AND the original is provably unchanged: every slot
+    still holds the identical object (see _same_list). This is exact and
+    type-strict; it never relies on stored hashes, which a live original can
+    outdate and which collide (hash(-1) == hash(-2), hash(1) == hash(1.0)).
 
     Args:
         a: First container (list, set, or dict)
         b: Second container (list, set, or dict)
 
     Returns:
-        True if containers are known equal via cache, False if unknown (need full comparison)
+        True if containers are known equal, False if unknown (caller must
+        compare in full).
     """
     if type(a) is not type(b):
         return False
-
-    id_a, id_b = id(a), id(b)
-
-    # Same object - trivially equal (but this should be caught by identity check in diff)
-    if id_a == id_b:
+    if a is b:
         return True
-
-    if isinstance(a, list):
-        # Quick length check
-        if len(a) != len(b):
-            return False
-
-        # Check if a is a known copy
-        a_is_copy = id_a in _primitive_list_copies and _primitive_list_copies[id_a] is a
-        # Check if b is a known copy
-        b_is_copy = id_b in _primitive_list_copies and _primitive_list_copies[id_b] is b
-        # Check if a is an original in cache
-        a_is_original = id_a in _large_list_cache and _large_list_cache[id_a][0] is a
-        # Check if b is an original in cache
-        b_is_original = id_b in _large_list_cache and _large_list_cache[id_b][0] is b
-
-        # If neither is in the cache system, we can't short-circuit
-        if not (a_is_copy or a_is_original or b_is_copy or b_is_original):
-            return False
-
-        # Get content hashes
-        hash_a = hash_b = None
-
-        if a_is_original:
-            _, _, hash_a, _ = _large_list_cache[id_a]
-        elif a_is_copy:
-            # Find original that a is a copy of
-            for orig_id, (orig, copy, h, _) in _large_list_cache.items():
-                if copy is a:
-                    hash_a = h
-                    break
-
-        if b_is_original:
-            _, _, hash_b, _ = _large_list_cache[id_b]
-        elif b_is_copy:
-            # Find original that b is a copy of
-            for orig_id, (orig, copy, h, _) in _large_list_cache.items():
-                if copy is b:
-                    hash_b = h
-                    break
-
-        # If we have both hashes and they match, containers are equal
-        if hash_a is not None and hash_b is not None and hash_a == hash_b:
-            return True
-
+    kind = type(a)
+    if kind is list:
+        cache, same = _large_list_cache, _same_list
+    elif kind is set:
+        cache, same = _large_set_cache, _same_set
+    elif kind is dict:
+        cache, same = _large_dict_cache, _same_dict
+    else:
         return False
-
-    elif isinstance(a, set):
-        if len(a) != len(b):
-            return False
-
-        a_is_copy = id_a in _primitive_set_copies and _primitive_set_copies[id_a] is a
-        b_is_copy = id_b in _primitive_set_copies and _primitive_set_copies[id_b] is b
-        a_is_original = id_a in _large_set_cache and _large_set_cache[id_a][0] is a
-        b_is_original = id_b in _large_set_cache and _large_set_cache[id_b][0] is b
-
-        if not (a_is_copy or a_is_original or b_is_copy or b_is_original):
-            return False
-
-        hash_a = hash_b = None
-
-        if a_is_original:
-            _, _, hash_a, _ = _large_set_cache[id_a]
-        elif a_is_copy:
-            for orig_id, (orig, copy, h, _) in _large_set_cache.items():
-                if copy is a:
-                    hash_a = h
-                    break
-
-        if b_is_original:
-            _, _, hash_b, _ = _large_set_cache[id_b]
-        elif b_is_copy:
-            for orig_id, (orig, copy, h, _) in _large_set_cache.items():
-                if copy is b:
-                    hash_b = h
-                    break
-
-        if hash_a is not None and hash_b is not None and hash_a == hash_b:
-            return True
-
+    if len(a) != len(b):
         return False
-
-    elif isinstance(a, dict):
-        if len(a) != len(b):
-            return False
-
-        a_is_copy = id_a in _primitive_dict_copies and _primitive_dict_copies[id_a] is a
-        b_is_copy = id_b in _primitive_dict_copies and _primitive_dict_copies[id_b] is b
-        a_is_original = id_a in _large_dict_cache and _large_dict_cache[id_a][0] is a
-        b_is_original = id_b in _large_dict_cache and _large_dict_cache[id_b][0] is b
-
-        if not (a_is_copy or a_is_original or b_is_copy or b_is_original):
-            return False
-
-        hash_a = hash_b = None
-
-        if a_is_original:
-            _, _, hash_a, _ = _large_dict_cache[id_a]
-        elif a_is_copy:
-            for orig_id, (orig, copy, h, _) in _large_dict_cache.items():
-                if copy is a:
-                    hash_a = h
-                    break
-
-        if b_is_original:
-            _, _, hash_b, _ = _large_dict_cache[id_b]
-        elif b_is_copy:
-            for orig_id, (orig, copy, h, _) in _large_dict_cache.items():
-                if copy is b:
-                    hash_b = h
-                    break
-
-        if hash_a is not None and hash_b is not None and hash_a == hash_b:
-            return True
-
-        return False
-
+    for orig, cp in ((a, b), (b, a)):
+        entry = cache.get(id(orig))
+        if entry is not None and entry[0] is orig and entry[1] is cp:
+            return same(orig, cp)
     return False
 
 
@@ -1287,13 +1215,14 @@ def _deepcopy_list(x, memo):
 
     For lists with >= _LARGE_LIST_THRESHOLD elements containing only primitive
     immutable types (None, bool, int, float, complex, str, bytes), we cache
-    the copy and reuse it on subsequent checkpoints if the content hash matches.
+    the copy and reuse it on subsequent checkpoints if the list is unchanged
+    (exact identity check against the copy, see _same_list).
     This avoids O(n) deep copy on repeated checkpoints of unchanged data.
 
     Optimization flow for large lists:
     1. Check if already in memo (handles circular references)
     2. Check if all elements are primitive immutables (fast type check)
-    3. If primitive: compute hash, check cache, return cached or create new
+    3. If primitive: return cached copy if unchanged, else create new
     4. If non-primitive: fall through to standard deep copy
 
     The cache is also used by checkpoint.py to skip alias traversal for
@@ -1318,42 +1247,29 @@ def _deepcopy_list(x, memo):
     if n >= _LARGE_LIST_THRESHOLD:
         # Check cache FIRST by id (O(1)) before expensive O(n) operations
         if obj_id in _large_list_cache:
-            cached_list, cached_copy, cached_hash, cached_len = _large_list_cache[obj_id]
-            # Check identity (O(1)) and length (O(1)) before expensive hash
-            if cached_list is x and cached_len == n:
-                try:
-                    if hash(tuple(x)) == cached_hash:
-                        # Cache hit! Reuse the same copy
-                        log(f"[deepcopy] Cache hit for primitive list ({n:,} elements)")
-                        memo[obj_id] = cached_copy
-                        return cached_copy
-                except TypeError:
-                    pass  # List became unhashable, fall through
+            cached_list, cached_copy, cached_len = _large_list_cache[obj_id]
+            # Check identity (O(1)) and length (O(1)) before the O(n) slot check
+            if cached_list is x and cached_len == n and _same_list(x, cached_copy):
+                # Cache hit: unchanged since copied, reuse the same copy
+                log(f"[deepcopy] Cache hit for primitive list ({n:,} elements)")
+                memo[obj_id] = cached_copy
+                return cached_copy
 
         # No cache hit - check if eligible for caching
         if _list_has_only_primitives(x):
-            try:
-                # Compute content hash for change detection
-                content_hash = hash(tuple(x))
+            # Cache miss or stale entry - create new shallow copy
+            log(f"[deepcopy] Caching primitive list ({n:,} elements)")
 
-                # Cache miss or stale entry - create new shallow copy
-                log(f"[deepcopy] Caching primitive list ({n:,} elements)")
+            # Prune cache if needed before adding new entry
+            _maybe_prune_list_cache()
 
-                # Prune cache if needed before adding new entry
-                _maybe_prune_list_cache()
-
-                # Shallow copy is safe since all elements are immutable
-                y = x.copy()
-                _large_list_cache[obj_id] = (x, y, content_hash, n)
-                # Track copy so alias traversal can recognize it (keyed by copy's id)
-                _primitive_list_copies[id(y)] = y
-                memo[obj_id] = y
-                return y
-
-            except TypeError:
-                # Unhashable elements despite passing immutability check
-                # (shouldn't happen, but be safe)
-                log(f"[deepcopy] List has unhashable elements, using standard copy")
+            # Shallow copy is safe since all elements are immutable
+            y = x.copy()
+            _large_list_cache[obj_id] = (x, y, n)
+            # Track copy so alias traversal can recognize it (keyed by copy's id)
+            _primitive_list_copies[id(y)] = y
+            memo[obj_id] = y
+            return y
 
     # Standard deep copy for small lists or lists with mutable contents
     y = []
@@ -1412,7 +1328,7 @@ def _deepcopy_set(x, memo):
 
     For sets with >= _LARGE_LIST_THRESHOLD elements containing only primitive
     immutable types, we cache the copy and reuse it on subsequent checkpoints
-    if the content hash matches.
+    if the container is unchanged (exact identity check against the copy).
     """
     obj_id = id(x)
 
@@ -1426,36 +1342,25 @@ def _deepcopy_set(x, memo):
     if n >= _LARGE_LIST_THRESHOLD:
         # Check cache FIRST by id (O(1)) before expensive O(n) operations
         if obj_id in _large_set_cache:
-            cached_set, cached_copy, cached_hash, cached_len = _large_set_cache[obj_id]
-            # Check identity (O(1)) and length (O(1)) before expensive hash
-            if cached_set is x and cached_len == n:
-                try:
-                    if hash(frozenset(x)) == cached_hash:
-                        # Cache hit! Reuse the same copy
-                        log(f"[deepcopy] Cache hit for primitive set ({n:,} elements)")
-                        memo[obj_id] = cached_copy
-                        return cached_copy
-                except TypeError:
-                    pass  # Set became unhashable, fall through
+            cached_set, cached_copy, cached_len = _large_set_cache[obj_id]
+            # Check identity (O(1)) and length (O(1)) before the O(n) check
+            if cached_set is x and cached_len == n and _same_set(x, cached_copy):
+                # Cache hit: unchanged since copied, reuse the same copy
+                log(f"[deepcopy] Cache hit for primitive set ({n:,} elements)")
+                memo[obj_id] = cached_copy
+                return cached_copy
 
         # No cache hit - check if eligible for caching
         if _set_has_only_primitives(x):
-            try:
-                # Compute content hash for change detection
-                content_hash = hash(frozenset(x))
+            # Cache miss or stale entry - create new shallow copy
+            log(f"[deepcopy] Caching primitive set ({n:,} elements)")
 
-                # Cache miss or stale entry - create new shallow copy
-                log(f"[deepcopy] Caching primitive set ({n:,} elements)")
-
-                # Shallow copy is safe since all elements are immutable
-                y = x.copy()
-                _large_set_cache[obj_id] = (x, y, content_hash, n)
-                _primitive_set_copies[id(y)] = y
-                memo[obj_id] = y
-                return y
-
-            except TypeError:
-                log(f"[deepcopy] Set has unhashable elements, using standard copy")
+            # Shallow copy is safe since all elements are immutable
+            y = x.copy()
+            _large_set_cache[obj_id] = (x, y, n)
+            _primitive_set_copies[id(y)] = y
+            memo[obj_id] = y
+            return y
 
     # Standard deep copy for small sets or sets with mutable contents
     y = set()
@@ -1474,7 +1379,7 @@ def _deepcopy_dict(x, memo):
 
     For dicts with >= _LARGE_LIST_THRESHOLD items where all VALUES are primitive
     immutable types, we cache the copy and reuse it on subsequent checkpoints
-    if the content hash matches.
+    if the container is unchanged (exact identity check against the copy).
     """
     obj_id = id(x)
 
@@ -1488,37 +1393,25 @@ def _deepcopy_dict(x, memo):
     if n >= _LARGE_LIST_THRESHOLD:
         # Check cache FIRST by id (O(1)) before expensive O(n) operations
         if obj_id in _large_dict_cache:
-            cached_dict, cached_copy, cached_hash, cached_len = _large_dict_cache[obj_id]
-            # Check identity (O(1)) and length (O(1)) before expensive hash
-            if cached_dict is x and cached_len == n:
-                try:
-                    if hash(tuple(sorted(x.items()))) == cached_hash:
-                        # Cache hit! Reuse the same copy
-                        log(f"[deepcopy] Cache hit for primitive dict ({n:,} items)")
-                        memo[obj_id] = cached_copy
-                        return cached_copy
-                except TypeError:
-                    pass  # Dict became unhashable, fall through
+            cached_dict, cached_copy, cached_len = _large_dict_cache[obj_id]
+            # Check identity (O(1)) and length (O(1)) before the O(n) check
+            if cached_dict is x and cached_len == n and _same_dict(x, cached_copy):
+                # Cache hit: unchanged since copied, reuse the same copy
+                log(f"[deepcopy] Cache hit for primitive dict ({n:,} items)")
+                memo[obj_id] = cached_copy
+                return cached_copy
 
         # No cache hit - check if eligible for caching
         if _dict_has_only_primitive_values(x):
-            try:
-                # Compute content hash for change detection
-                # Keys are always immutable, values are primitives
-                content_hash = hash(tuple(sorted(x.items())))
+            # Cache miss or stale entry - create new shallow copy
+            log(f"[deepcopy] Caching primitive dict ({n:,} items)")
 
-                # Cache miss or stale entry - create new shallow copy
-                log(f"[deepcopy] Caching primitive dict ({n:,} items)")
-
-                # Shallow copy is safe since all values are immutable
-                y = x.copy()
-                _large_dict_cache[obj_id] = (x, y, content_hash, n)
-                _primitive_dict_copies[id(y)] = y
-                memo[obj_id] = y
-                return y
-
-            except TypeError:
-                log(f"[deepcopy] Dict has unhashable keys, using standard copy")
+            # Shallow copy is safe since all values are immutable
+            y = x.copy()
+            _large_dict_cache[obj_id] = (x, y, n)
+            _primitive_dict_copies[id(y)] = y
+            memo[obj_id] = y
+            return y
 
     # Standard deep copy for small dicts or dicts with mutable values
     y = {}

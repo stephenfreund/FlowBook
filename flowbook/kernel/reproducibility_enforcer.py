@@ -1001,12 +1001,14 @@ class ReproducibilityEnforcer:
         # This happens when the same cell is executed twice in a row - the first execution
         # sets pending deletion, and the second execution creates a new checkpoint with
         # the same name. We must not delete the newly created checkpoint!
+        # The deep-copy container cache is NOT cleared here: it holds the
+        # copies made by this cell's pre-checkpoint, which the diff below uses
+        # for its exact unchanged-container fast path. It is cleared right
+        # after the diff instead (see "Compute diff" below).
         current_cell_checkpoint = f"{PRE_CHECKPOINT_PREFIX}{cell_id}"
         if self._pending_checkpoint_deletion is not None:
             if self._pending_checkpoint_deletion != current_cell_checkpoint:
                 self.checkpoints.delete(self._pending_checkpoint_deletion)
-                from flowbook.kernel_support.deepcopy import clear_container_cache
-                clear_container_cache()
             self._pending_checkpoint_deletion = None
 
         # The previous check() left _pending_snapshot set so the kernel could
@@ -1100,9 +1102,17 @@ class ReproducibilityEnforcer:
 
         # Compute diff to get actual changes
         with timer(key="check:compute_diff", message=f"[Inst-Run] Computing diff for {cell_id}"):
-            current_diff, typed_changes = self._compute_diff_and_changes(
-                pre_checkpoint, namespace, tracking
-            )
+            try:
+                current_diff, typed_changes = self._compute_diff_and_changes(
+                    pre_checkpoint, namespace, tracking
+                )
+            finally:
+                # Drop the container cache once the diff is done, on every
+                # path (same cell rerun or not). It is a pure performance
+                # cache: keeping it only until the diff bounds its memory to
+                # one checkpoint and keeps every later step independent of it.
+                from flowbook.kernel_support.deepcopy import clear_container_cache
+                clear_container_cache()
 
         # Check for truncation first
         truncated_vars = _check_for_truncation(current_diff)
@@ -2388,6 +2398,9 @@ class ReproducibilityEnforcer:
                 structural_reads={},
                 structural_mode=_STRUCTURAL_ENFORCE,
             )
+            # Mirror check(): the container cache only lives until the diff.
+            from flowbook.kernel_support.deepcopy import clear_container_cache
+            clear_container_cache()
 
             # Conflict resolution (simulated for timing measurement)
             my_position = self._get_position(cell_id)
@@ -2450,11 +2463,10 @@ class ReproducibilityEnforcer:
         # created checkpoint (same name) at the start of check(), causing a crash
         # when trying to restore later.
         self._pending_checkpoint_deletion = None
-        # The deep-copy container cache is normally cleared when the pending
-        # checkpoint deletion is processed at the start of the next check();
-        # cancelling the deletion above would leave the cache (plus both
-        # checkpoints) alive after a rejection. Clear it now — it is a pure
-        # performance cache, always safe to drop.
+        # check() already dropped the deep-copy container cache after its diff;
+        # the rollback's restore may have filled it again with copies of the
+        # restored values. Clear it — it is a pure performance cache, always
+        # safe to drop.
         from flowbook.kernel_support.deepcopy import clear_container_cache
         clear_container_cache()
 
