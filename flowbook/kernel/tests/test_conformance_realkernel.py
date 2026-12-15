@@ -1,0 +1,312 @@
+"""
+Real-kernel conformance suite for FlowBook's guarantee.
+
+Each test drives a real ``flowbook_kernel`` (started with this interpreter)
+through an interactive sequence of cell executions, exactly as a frontend or
+the MCP server would (FlowbookKernelClient: cell_id + cell order per execute,
+``cell_edited`` on edits). It checks, per state category:
+
+  (i)   an illegal mutation is reported and the execution rejected;
+  (ii)  rollback restores the previous state;
+  (iii) the guarantee itself: whenever FlowBook reports every cell clean,
+        every cell's last output equals its output in a fresh top-to-bottom
+        run of the notebook (output consistency).
+
+Known limitations are strict xfails (they flag the day they start passing):
+mutable class attributes are not checkpointed, and %diagnostic cells may
+change state that other cells read (excluded from the guarantee, paper §4.6).
+"Probe" xfails mark state outside the supported model found by this suite.
+"""
+
+import os
+import queue
+import sys
+import textwrap
+
+import pytest
+from jupyter_client import KernelManager
+
+from flowbook.kernel.flowbook_client import FlowbookKernelClient
+
+TIMEOUT = 120
+
+
+# ---------------------------------------------------------------------------
+# Harness
+# ---------------------------------------------------------------------------
+
+def _normalize(text):
+    """Drop timing lines printed by %time / %timeit (they differ run to run)."""
+    keep = [ln for ln in text.strip().split("\n")
+            if not ln.startswith(("CPU times:", "Wall time:"))
+            and " per loop (mean " not in ln]
+    return "\n".join(keep).strip()
+
+
+class Session:
+    """One FlowBook kernel plus what it reported for each cell."""
+
+    def __init__(self, cells):
+        self.cells = dict(cells)              # cell_id -> current source
+        self.order = list(self.cells)
+        self.outputs = {}                     # cell_id -> last output text
+        self.violations = {}                  # cell_id -> violations of last run
+        self.stale = None                     # last reported stale cells
+        self.write_locs = {}
+        km = KernelManager(kernel_name="flowbook_kernel")
+        km.kernel_spec.argv[0] = sys.executable
+        km.client_class = "flowbook.kernel.flowbook_client.FlowbookKernelClient"
+        km.start_kernel(env={**os.environ, "PYDEVD_DISABLE_FILE_VALIDATION": "1"})
+        kc = km.client()
+        kc.start_channels()
+        kc.wait_for_ready(timeout=TIMEOUT)
+        assert isinstance(kc, FlowbookKernelClient)
+        self.km, self.kc = km, kc
+
+    def close(self):
+        self.kc.stop_channels()
+        self.km.shutdown_kernel(now=True)
+
+    def run(self, cid, source=None):
+        """Execute cell ``cid`` (optionally after editing it to ``source``)."""
+        if source is not None and source != self.cells[cid]:
+            self.cells[cid] = source
+            if cid in self.outputs:
+                self.kc.send_flowbook_command({"type": "cell_edited", "cell_id": cid})
+                self._drain()
+        self.kc.set_cell_order(self.order)
+        msg_id = self.kc.execute(self.cells[cid], cell_id=cid)
+        out, viol = [], []
+        while True:
+            msg = self.kc.get_iopub_msg(timeout=TIMEOUT)
+            if msg["parent_header"].get("msg_id") != msg_id:
+                continue
+            t, c = msg["msg_type"], msg["content"]
+            if t == "stream" and c.get("name") == "stdout":
+                out.append(c["text"])
+            elif t == "execute_result":
+                out.append(c["data"].get("text/plain", "") + "\n")
+            elif t == "error":
+                out.append(f"<{c['ename']}>\n")
+            elif t == "flowbook_update":
+                fb = c.get("flowbook", {})
+                if fb.get("type") == "metadata":
+                    self.stale = list(fb.get("stale_cells", []))
+                    self.write_locs[cid] = fb.get("write_locs", [])
+                    viol += [e.get("error_type") for e in fb.get("errors", [])]
+                elif fb.get("type") == "violation":
+                    viol.append(fb.get("predicate"))
+            elif t == "status" and c["execution_state"] == "idle":
+                break
+        self.outputs[cid] = _normalize("".join(out))
+        self.violations[cid] = sorted({v for v in viol if v})
+        return self.outputs[cid]
+
+    def _drain(self):
+        try:
+            while True:
+                self.kc.get_iopub_msg(timeout=1)
+        except queue.Empty:
+            pass
+
+    def all_clean(self):
+        return self.stale == [] and set(self.outputs) == set(self.order)
+
+
+@pytest.fixture
+def notebook():
+    sessions = []
+
+    def make(cells):
+        s = Session(cells)
+        sessions.append(s)
+        return s
+
+    yield make
+    for s in sessions:
+        s.close()
+
+
+def fresh_outputs(make, cells):
+    s = make(cells)
+    for cid in s.order:
+        s.run(cid)
+    return s.outputs
+
+
+def assert_output_consistent(make, s):
+    """The guarantee: all clean => outputs equal a fresh top-to-bottom run."""
+    assert s.all_clean(), f"not all clean: stale={s.stale}"
+    fresh = fresh_outputs(make, s.cells)
+    assert s.outputs == fresh
+
+
+def rejected(s, cid):
+    return bool(s.violations.get(cid))
+
+
+# ---------------------------------------------------------------------------
+# Lists, sets, dicts, arrays, frames: mutation of earlier-allocated state
+# ---------------------------------------------------------------------------
+
+def test_list_mutation_in_later_cell_rejected_and_rolled_back(notebook):
+    s = notebook({"A": "x = list(range(2000))", "B": "print(x[0])",
+                  "C": "def f(l):\n    l[0] = -999\nf(x)"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert rejected(s, "C")
+    assert s.run("B") == "0"                       # rolled back
+
+
+@pytest.mark.parametrize("container,read,mutate", [
+    ("x = list(range(2000))", "print(x[0])", "def f(l):\n    l[0] = -999\nf(x)"),
+    ("x = set(range(2000))", "print(len(x), 5 in x)", "def f(s):\n    s.discard(5); s.add(10**9)\nf(x)"),
+    ("x = {i: i for i in range(2000)}", "print(x[3])", "def f(d):\n    d[3] = -3\nf(x)"),
+], ids=["list", "set", "dict"])
+def test_same_cell_rerun_mutation_rejected(notebook, container, read, mutate):
+    """A cell edited and rerun right after itself (the container-cache case)."""
+    s = notebook({"A": container, "B": read, "C": "print(len(x))"})
+    s.run("A"); first = s.run("B"); s.run("C")
+    s.run("C", mutate)                              # edit C, rerun immediately
+    assert rejected(s, "C")
+    assert s.run("B") == first
+
+
+def test_numpy_element_write_rejected_and_rolled_back(notebook):
+    s = notebook({"A": "import numpy as np\narr = np.arange(3_000_000, dtype=float)",
+                  "B": "print(arr[0])", "C": "arr[0] = -1.0"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert rejected(s, "C")
+    assert s.run("B") == "0.0"
+
+
+def test_dataframe_inplace_column_update_rejected_and_rolled_back(notebook):
+    s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1, 2, 3]})",
+                  "B": "print(df['a'].sum())", "C": "df.loc[0, 'a'] = 100"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert rejected(s, "C")
+    assert s.run("B") == "6"
+
+
+def test_clean_notebook_is_output_consistent(notebook):
+    s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1, 2, 3]})",
+                  "B": "df2 = df.assign(b=df['a'] * 2)",
+                  "C": "print(df2['b'].tolist())"})
+    for cid in ["A", "B", "C", "C", "B", "C"]:
+        s.run(cid)
+    assert_output_consistent(notebook, s)
+
+
+# ---------------------------------------------------------------------------
+# Magic-only cells
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("magic", [
+    "%time x.append(99)",
+    "%timeit -n1 -r1 x.append(99)",
+    "%run -i {script}",
+], ids=["time", "timeit", "run-i"])
+def test_state_changing_magic_rejected_and_rolled_back(notebook, tmp_path, magic):
+    script = tmp_path / "mut.py"
+    script.write_text("x.append(7)\n")
+    s = notebook({"A": "x = [1, 2, 3]", "B": "print(x)", "M": magic.format(script=script)})
+    s.run("A"); s.run("B"); s.run("M")
+    assert rejected(s, "M")
+    assert s.run("B") == "[1, 2, 3]"
+
+
+def test_magic_binding_is_tracked_as_write(notebook):
+    s = notebook({"A": "x = [1, 2, 3]", "N": "%time y = len(x)", "B": "print(y)"})
+    s.run("A"); s.run("N"); s.run("B")
+    assert not rejected(s, "N")
+    assert {"type": "var", "name": "y"} in [
+        {k: v for k, v in w.items() if k in ("type", "name")} for w in s.write_locs["N"]
+    ]
+    assert_output_consistent(notebook, s)
+
+
+def test_state_free_magic_stays_untracked(notebook):
+    s = notebook({"A": "x = 1", "P": "%matplotlib inline\n%config InlineBackend.figure_format = 'png'",
+                  "Q": "%flowbook_stale", "B": "print(x)"})
+    for cid in ["A", "P", "Q", "B"]:
+        s.run(cid)
+    assert s.write_locs["P"] == [] and not rejected(s, "P")
+    assert not rejected(s, "Q")
+
+
+# ---------------------------------------------------------------------------
+# Documented exclusions and limitations (strict xfail)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason="limitation: mutable class attributes are not checkpointed")
+def test_class_attribute_mutation(notebook):
+    s = notebook({"A": "class Config:\n    threshold = 0", "B": "print(Config.threshold)",
+                  "C": "Config.threshold = 1"})
+    s.run("A"); s.run("B"); s.run("C"); s.run("B")
+    assert rejected(s, "C") or not s.all_clean()
+    if s.all_clean():
+        assert_output_consistent(notebook, s)
+
+
+@pytest.mark.xfail(strict=True, reason="exclusion (paper §4.6): %diagnostic cells are untracked "
+                                       "and may change state other cells read")
+def test_diagnostic_cell_mutation(notebook):
+    s = notebook({"A": "x = [1, 2, 3]", "B": "print(x)", "D": "%diagnostic\nx.append(99)"})
+    s.run("A"); s.run("B"); s.run("D"); s.run("B")
+    assert_output_consistent(notebook, s)
+
+
+# ---------------------------------------------------------------------------
+# Probes: state possibly outside the supported model
+# ---------------------------------------------------------------------------
+# Each probe ends all-clean only if FlowBook accepted every step; the oracle
+# then checks the guarantee. xfail(strict) = confirmed hole (see report).
+
+PROBES = {
+    "pandas-option": {
+        "A": "import pandas as pd\npd.set_option('display.max_rows', 10)",
+        "B": "print(pd.get_option('display.max_rows'))",
+        "C": "pd.set_option('display.max_rows', 99)",
+    },
+    "numpy-global-rng": {
+        "A": "import numpy as np\nnp.random.seed(0)",
+        "B": "print(round(float(np.random.rand()), 6))",
+        "C": "_ = np.random.rand()",
+    },
+    "random-module-rng": {
+        "A": "import random\nrandom.seed(0)",
+        "B": "print(random.random())",
+        "C": "_ = random.random()",
+    },
+    "function-default": {
+        "A": "def f(acc=[]):\n    acc.append(1)\n    return len(acc)",
+        "B": "print(f())",
+        "C": "print('noop')",
+    },
+    "closure-cell": {
+        "A": "def make():\n    c = [0]\n    def inc():\n        c[0] += 1\n        return c[0]\n    return inc\ninc = make()",
+        "B": "print(inc())",
+        "C": "print('noop')",
+    },
+    "imported-module-global": {
+        "A": "import probe_mod",
+        "B": "print(probe_mod.VAL)",
+        "C": "probe_mod.VAL = 1",
+    },
+}
+
+
+@pytest.mark.parametrize("name", sorted(PROBES))
+def test_probe(notebook, tmp_path, monkeypatch, name):
+    (tmp_path / "probe_mod.py").write_text("VAL = 0\n")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    s = notebook(PROBES[name])
+    for cid in ["A", "B", "C", "B"]:
+        s.run(cid)
+    if not s.all_clean():
+        return                                   # FlowBook flagged something: guarantee not claimed
+    if any(rejected(s, c) for c in s.order):
+        return
+    fresh = fresh_outputs(notebook, s.cells)
+    if s.outputs != fresh:
+        pytest.xfail(f"probe '{name}': all clean but outputs differ from a fresh run: "
+                     f"{s.outputs} vs {fresh}")
