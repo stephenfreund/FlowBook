@@ -87,6 +87,11 @@ class RerunOverheadCDFData:
     breakdown: Dict[int, Dict[int, tuple]] = (
         None  # breakdown[cell_idx][iter] = (ckpt, check)
     )
+    # Per measurement, aligned with total_overhead_ms: how it was measured
+    # ("real" rerun or "simulated") and the real rerun's outcome
+    # (unchanged / state_changing / violating / error; "simulated" otherwise).
+    outcomes: List[str] = None
+    modes: List[str] = None
 
 
 def extract_rerun_overhead_data(
@@ -103,6 +108,8 @@ def extract_rerun_overhead_data(
     total_overhead_ms = []
     checkpoint_ms = []
     check_ms = []
+    outcomes = []
+    modes = []
 
     for data in raw_data_list:
         rerun = data.get("rerun_overhead")
@@ -111,9 +118,15 @@ def extract_rerun_overhead_data(
 
         measurements = rerun.get("measurements", [])
         for m in measurements:
+            mode = m.get("mode", rerun.get("mode", "simulated"))
+            outcome = m.get("outcome") or "simulated"
+            if mode == "real" and outcome == "empty":
+                continue  # cell has no code: nothing was rerun
             total_overhead_ms.append(m.get("total_overhead_ms", 0.0))
             checkpoint_ms.append(m.get("checkpoint_ms", 0.0))
             check_ms.append(m.get("check_ms", 0.0))
+            outcomes.append(outcome)
+            modes.append(mode)
 
     if not total_overhead_ms:
         return None
@@ -129,7 +142,35 @@ def extract_rerun_overhead_data(
         total_percentiles=total_percentiles,
         checkpoint_ms=checkpoint_ms,
         check_ms=check_ms,
+        outcomes=outcomes,
+        modes=modes,
     )
+
+
+def rerun_outcome_summary(data: "RerunOverheadCDFData") -> Dict[str, Dict[str, float]]:
+    """Per-outcome count and P50/P95/P99/max of total rerun overhead (ms).
+
+    Includes an "all" row. Outcomes come from real reruns (unchanged,
+    state_changing, violating, error) or are "simulated".
+    """
+    import numpy as np
+
+    groups: Dict[str, List[float]] = {"all": list(data.total_overhead_ms)}
+    for value, outcome in zip(data.total_overhead_ms, data.outcomes or []):
+        groups.setdefault(outcome, []).append(value)
+    summary = {}
+    for name, values in groups.items():
+        if not values:
+            continue
+        arr = np.asarray(values, dtype=float)
+        summary[name] = {
+            "n": int(arr.size),
+            "p50": float(np.percentile(arr, 50)),
+            "p95": float(np.percentile(arr, 95)),
+            "p99": float(np.percentile(arr, 99)),
+            "max": float(arr.max()),
+        }
+    return summary
 
 
 def render_rerun_overhead_cdf(

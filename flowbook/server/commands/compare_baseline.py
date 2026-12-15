@@ -306,7 +306,21 @@ class ComparisonResult:
 
 @dataclass
 class RerunOverheadMeasurement:
-    """A single rerun overhead measurement."""
+    """A single rerun overhead measurement.
+
+    mode "real": the cell's source was executed again on the kernel that ran
+    the notebook (as a user rerun would). checkpoint_ms / check_ms are the
+    kernel's pre-checkpoint and check durations, code_ms the cell's own
+    computation, and outcome classifies the rerun:
+      "unchanged"       no location changed,
+      "state_changing"  some location changed (changed_locs non-empty),
+      "violating"       a rerun-consistency predicate failed (the harness runs
+                        with continue_after_violation on, so it was kept),
+      "error"           the cell raised or timed out,
+      "empty"           the cell has no code.
+    mode "simulated": %measure_rerun_overhead (checkpoint + diff + simulated
+    conflict checks against the unchanged namespace; the cell is NOT run).
+    """
     iteration: int
     cell_id: str
     cell_index: int
@@ -315,6 +329,11 @@ class RerunOverheadMeasurement:
     total_overhead_ms: float
     checkpoint_by_var: Dict[str, float] = field(default_factory=dict)
     checkpoint_var_costs: Dict[str, Any] = field(default_factory=dict)
+    mode: str = "simulated"
+    code_ms: float = 0.0
+    outcome: str = ""
+    changed_locs: List[Any] = field(default_factory=list)
+    violations: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -322,6 +341,7 @@ class RerunOverheadResult:
     """Result of rerun overhead measurements."""
     rerun_n: int
     quartile_indices: List[int]
+    mode: str = "simulated"
     measurements: List[RerunOverheadMeasurement] = field(default_factory=list)
 
 
@@ -882,6 +902,7 @@ def execute_cell_flowbook(
             "violation": violation_msg,
             "predicate_violations": predicate_violations,  # Include full violation details
             "stale_cells": flowbook_metadata.get("stale_cells", []),
+            "changed_locs": flowbook_metadata.get("changed_locs", []),
             "checking_result": {
                 "cell_status": cell_status,
                 "reasons": cell_reasons,
@@ -1722,6 +1743,7 @@ def run_flowbook_timing(
     notebook_content: Dict[str, Any],
     cell_timeout: float,
     rerun_n: int = 0,
+    rerun_mode: str = "real",
 ) -> Tuple[TimingResults, Optional[RerunOverheadResult]]:
     """
     Run notebook on FlowBook kernel and collect TIMING metrics only (Scalene OFF).
@@ -1730,6 +1752,7 @@ def run_flowbook_timing(
         notebook_content: Notebook JSON
         cell_timeout: Timeout per cell in seconds
         rerun_n: Number of rerun overhead measurement iterations at quartile cells
+        rerun_mode: "real" (re-execute the cells) or "simulated" (%measure_rerun_overhead)
 
     Returns:
         Tuple of (TimingResults, Optional[RerunOverheadResult])
@@ -1898,7 +1921,8 @@ def run_flowbook_timing(
             log("RERUN OVERHEAD MEASUREMENT")
             log("=" * 60)
             rerun_overhead_result = measure_rerun_overhead(
-                kernel_client, code_cells, rerun_n, timeout=cell_timeout
+                kernel_client, code_cells, rerun_n, timeout=cell_timeout,
+                mode=rerun_mode,
             )
             log("")
 
@@ -2440,17 +2464,87 @@ def run_flowbook_memory_v5(
     return result
 
 
+def _classify_rerun(timing: Dict[str, Any]) -> str:
+    """Outcome of one real rerun (see RerunOverheadMeasurement)."""
+    if timing.get("state_duration_ms") is None or (
+        timing.get("error") and not timing.get("predicate_violations")
+    ):
+        return "error"
+    if timing.get("predicate_violations"):
+        return "violating"
+    if timing.get("changed_locs"):
+        return "state_changing"
+    return "unchanged"
+
+
+def _measure_real_reruns(
+    kernel_client: BlockingKernelClient,
+    code_cells: List[dict],
+    quartile_indices: List[int],
+    rerun_n: int,
+    timeout: float,
+    result: RerunOverheadResult,
+) -> RerunOverheadResult:
+    """Re-execute the quartile cells rerun_n times; see measure_rerun_overhead."""
+    cell_order = [c.get("id", f"cell_{i}") for i, c in enumerate(code_cells)]
+    total = rerun_n * len(quartile_indices)
+    count = 0
+    for iteration in range(rerun_n):
+        log(f"Rerun Overhead (real): Iteration {iteration + 1}/{rerun_n}...")
+        for idx in quartile_indices:
+            cell = code_cells[idx]
+            cell_id = cell.get("id", f"cell_{idx}")
+            source = cell.get("source", "")
+            if isinstance(source, list):
+                source = "".join(source)
+            count += 1
+            if not source.strip():
+                result.measurements.append(RerunOverheadMeasurement(
+                    iteration=iteration, cell_id=cell_id, cell_index=idx,
+                    checkpoint_ms=0.0, check_ms=0.0, total_overhead_ms=0.0,
+                    mode="real", outcome="empty",
+                ))
+                continue
+            log(f"  Rerunning cell {idx+1} ({cell_id}) [{count}/{total}]...")
+            timing = execute_cell_flowbook(kernel_client, source, cell_id, cell_order, timeout)
+            state_ms = timing.get("state_duration_ms") or 0.0
+            check_ms = timing.get("check_duration_ms") or 0.0
+            outcome = _classify_rerun(timing)
+            result.measurements.append(RerunOverheadMeasurement(
+                iteration=iteration,
+                cell_id=cell_id,
+                cell_index=idx,
+                checkpoint_ms=state_ms,
+                check_ms=check_ms,
+                total_overhead_ms=state_ms + check_ms,
+                mode="real",
+                code_ms=timing.get("code_duration_ms") or 0.0,
+                outcome=outcome,
+                changed_locs=timing.get("changed_locs", []),
+                violations=[pv.get("predicate", "unknown") for pv in timing.get("predicate_violations", [])],
+            ))
+            log(f"    Checkpoint: {state_ms:.1f}ms, Check: {check_ms:.1f}ms, "
+                f"Code: {timing.get('code_duration_ms') or 0.0:.1f}ms, Outcome: {outcome}")
+    return result
+
+
 def measure_rerun_overhead(
     kernel_client: BlockingKernelClient,
     code_cells: List[dict],
     rerun_n: int,
     timeout: float = 30.0,
+    mode: str = "real",
 ) -> RerunOverheadResult:
     """
     Measure rerun overhead at quartile-boundary cells.
 
-    For each iteration 0..N-1, for each quartile cell, sends the
-    %measure_rerun_overhead magic command and captures timing data.
+    For each iteration 0..N-1, for each quartile cell:
+      mode "real":      re-executes the cell's source on the kernel that ran
+                        the notebook and records the kernel's checkpoint/check
+                        timings and the rerun's outcome (see
+                        RerunOverheadMeasurement);
+      mode "simulated": sends the %measure_rerun_overhead magic (checkpoint,
+                        diff and simulated checks; the cell is not executed).
 
     Args:
         kernel_client: Active FlowBook kernel client
@@ -2477,13 +2571,20 @@ def measure_rerun_overhead(
             K - 1
         ]))
 
+    if mode not in ("real", "simulated"):
+        raise ValueError(f"unknown rerun mode {mode!r} (expected 'real' or 'simulated')")
+
     result = RerunOverheadResult(
         rerun_n=rerun_n,
         quartile_indices=quartile_indices,
+        mode=mode,
     )
 
     if not quartile_indices or rerun_n <= 0:
         return result
+
+    if mode == "real":
+        return _measure_real_reruns(kernel_client, code_cells, quartile_indices, rerun_n, timeout, result)
 
     total_measurements = rerun_n * len(quartile_indices)
     log(f"Rerun Overhead: {rerun_n} iterations x {len(quartile_indices)} quartile cells = {total_measurements} measurements")
@@ -2533,6 +2634,8 @@ def measure_rerun_overhead(
                     total_overhead_ms=overhead_data.get("total_overhead_ms", 0.0),
                     checkpoint_by_var=overhead_data.get("checkpoint_by_var", {}),
                     checkpoint_var_costs=overhead_data.get("checkpoint_var_costs", {}),
+                    mode="simulated",
+                    outcome="simulated",
                 ))
                 log(f"    Checkpoint: {overhead_data.get('checkpoint_ms', 0):.1f}ms, "
                     f"Check: {overhead_data.get('check_ms', 0):.1f}ms, "
@@ -2613,6 +2716,13 @@ class CompareBaselineCommand(NotebookCommand):
             help="Number of rerun overhead measurement iterations at quartile-boundary cells (default: 0)",
         )
         subparser.add_argument(
+            "--rerun-mode",
+            choices=["real", "simulated"],
+            default="real",
+            help="How --rerun measures: 'real' re-executes the cells (default); 'simulated' "
+                 "uses %%measure_rerun_overhead (checkpoint + diff + simulated checks, no execution)",
+        )
+        subparser.add_argument(
             "--trials",
             type=int,
             default=1,
@@ -2656,6 +2766,7 @@ class CompareBaselineCommand(NotebookCommand):
         do_baseline_memory = False  # Never run baseline memory
         run_baseline_timing_flag = not skip_baseline
         rerun_n = kwargs.get("rerun", 0)
+        rerun_mode = kwargs.get("rerun_mode", "real") or "real"
         num_trials = kwargs.get("trials", 1)
         start_trial = kwargs.get("start", 1)
         notebook_path = kwargs.get("notebook_path", "unknown.ipynb")
@@ -2732,7 +2843,8 @@ class CompareBaselineCommand(NotebookCommand):
                 log("PHASE 1: FLOWBOOK TIMING (Scalene OFF)")
                 log("=" * 60)
                 flowbook_timing, rerun_overhead = run_flowbook_timing(
-                    notebook_content, cell_timeout, rerun_n=rerun_n
+                    notebook_content, cell_timeout, rerun_n=rerun_n,
+                    rerun_mode=rerun_mode,
                 )
                 log("")
 
@@ -2811,6 +2923,7 @@ class CompareBaselineCommand(NotebookCommand):
                 }
                 if rerun_n > 0:
                     metadata_dict["rerun_n"] = rerun_n
+                    metadata_dict["rerun_mode"] = rerun_mode
                 if num_trials > 1:
                     metadata_dict["trial"] = trial_num
                     metadata_dict["num_trials"] = num_trials
@@ -2833,6 +2946,7 @@ class CompareBaselineCommand(NotebookCommand):
                     comparison_dict["rerun_overhead"] = {
                         "rerun_n": rerun_overhead.rerun_n,
                         "quartile_indices": rerun_overhead.quartile_indices,
+                        "mode": rerun_overhead.mode,
                         "measurements": [
                             {
                                 "iteration": m.iteration,
@@ -2843,6 +2957,11 @@ class CompareBaselineCommand(NotebookCommand):
                                 "total_overhead_ms": m.total_overhead_ms,
                                 "checkpoint_by_var": m.checkpoint_by_var,
                                 "checkpoint_var_costs": m.checkpoint_var_costs,
+                                "mode": m.mode,
+                                "code_ms": m.code_ms,
+                                "outcome": m.outcome,
+                                "changed_locs": m.changed_locs,
+                                "violations": m.violations,
                             }
                             for m in rerun_overhead.measurements
                         ],
@@ -2944,6 +3063,11 @@ class CompareBaselineCommand(NotebookCommand):
                     log(f"  Average checkpoint:   {avg_checkpoint:,.1f}ms")
                     log(f"  Average check:        {avg_check:,.1f}ms")
                     log(f"  Average total:        {avg_total:,.1f}ms")
+                    outcomes: Dict[str, int] = {}
+                    for m in rerun_overhead.measurements:
+                        outcomes[m.outcome or "unknown"] = outcomes.get(m.outcome or "unknown", 0) + 1
+                    log(f"  Mode: {rerun_overhead.mode}; outcomes: "
+                        + ", ".join(f"{k}={v}" for k, v in sorted(outcomes.items())))
                     log("")
 
                 # Checking results summary (exclude never_executed - empty code cells)

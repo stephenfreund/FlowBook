@@ -158,9 +158,70 @@ class TestMeasureRerunOverheadFunction:
         mock_client.get_iopub_msg.side_effect = mock_get_iopub_msg
 
         code_cells = [{"id": f"cell_{i}"} for i in range(5)]
-        result = measure_rerun_overhead(mock_client, code_cells, rerun_n=2, timeout=1.0)
+        result = measure_rerun_overhead(mock_client, code_cells, rerun_n=2, timeout=1.0, mode="simulated")
 
         # 5 cells -> 5 quartile indices [0,1,2,3,4]
         # 2 iterations * 5 quartiles = 10 measurements
         expected_count = 2 * 5
         assert len(result.measurements) == expected_count
+
+
+class TestRealRerunMode:
+    """--rerun-mode=real re-executes the cells and classifies each rerun."""
+
+    def test_classify(self):
+        from flowbook.server.commands.compare_baseline import _classify_rerun
+
+        ok = {"state_duration_ms": 1.0, "check_duration_ms": 1.0, "error": None,
+              "predicate_violations": [], "changed_locs": []}
+        assert _classify_rerun(ok) == "unchanged"
+        assert _classify_rerun({**ok, "changed_locs": [{"type": "var", "name": "x"}]}) == "state_changing"
+        assert _classify_rerun({**ok, "predicate_violations": [{"predicate": "no_read_and_write"}],
+                                "changed_locs": [{"type": "var", "name": "x"}]}) == "violating"
+        assert _classify_rerun({**ok, "error": "Traceback"}) == "error"
+        assert _classify_rerun({**ok, "state_duration_ms": None, "error": "Timeout"}) == "error"
+
+    def test_unknown_mode_rejected(self):
+        import pytest
+
+        with pytest.raises(ValueError):
+            measure_rerun_overhead(MagicMock(), [{"id": "a"}], rerun_n=1, mode="bogus")
+
+    def test_extraction_and_summary(self):
+        from flowbook.cli.compare_overhead import extract_rerun_overhead_data, rerun_outcome_summary
+
+        raw = [{"rerun_overhead": {"mode": "real", "measurements": [
+            {"total_overhead_ms": 10.0, "checkpoint_ms": 6.0, "check_ms": 4.0, "mode": "real", "outcome": "unchanged"},
+            {"total_overhead_ms": 30.0, "checkpoint_ms": 20.0, "check_ms": 10.0, "mode": "real", "outcome": "violating"},
+            {"total_overhead_ms": 0.0, "checkpoint_ms": 0.0, "check_ms": 0.0, "mode": "real", "outcome": "empty"},
+        ]}}, {"rerun_overhead": {"measurements": [   # old files: no mode/outcome
+            {"total_overhead_ms": 5.0, "checkpoint_ms": 3.0, "check_ms": 2.0},
+        ]}}]
+        data = extract_rerun_overhead_data(raw)
+        assert data.total_overhead_ms == [10.0, 30.0, 5.0]
+        assert data.outcomes == ["unchanged", "violating", "simulated"]
+        assert data.modes == ["real", "real", "simulated"]
+        summary = rerun_outcome_summary(data)
+        assert summary["all"]["n"] == 3 and summary["violating"]["max"] == 30.0
+
+    def test_real_reruns_on_kernel(self):
+        """End to end: rerun cells on a real flowbook_kernel."""
+        from flowbook.server.commands.compare_baseline import run_flowbook_timing
+
+        nb = {"cells": [
+            {"cell_type": "code", "id": "a", "source": "x = list(range(5000))"},
+            {"cell_type": "code", "id": "b", "source": "print(len(x))"},
+            {"cell_type": "code", "id": "c", "source": "acc = []"},
+            {"cell_type": "code", "id": "d", "source": "acc.append(1)"},
+        ]}
+        _, rerun = run_flowbook_timing(nb, cell_timeout=120, rerun_n=2, rerun_mode="real")
+        assert rerun.mode == "real"
+        assert len(rerun.measurements) == 2 * 4
+        by_cell = {}
+        for m in rerun.measurements:
+            assert m.mode == "real"
+            assert m.outcome in {"unchanged", "state_changing", "violating"}
+            assert m.total_overhead_ms == m.checkpoint_ms + m.check_ms > 0
+            by_cell.setdefault(m.cell_id, set()).add(m.outcome)
+        assert by_cell["b"] == {"unchanged"}
+        assert by_cell["d"] == {"violating"}          # reads and writes acc
