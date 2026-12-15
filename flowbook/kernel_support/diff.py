@@ -855,6 +855,24 @@ def _array_diff_mask(
     return nan_mismatch | value_mismatch
 
 
+def _iter_diff_indices(flat_a, flat_b, mask_fn, limit, chunk=1 << 20):
+    """Yield flat indices where mask_fn(a_chunk, b_chunk) is True, in order.
+
+    Works chunk by chunk (bounded memory) and stops after ``limit`` indices
+    (None = no limit; the caller may also stop early).
+    """
+    n = len(flat_a)
+    found = 0
+    for start in range(0, n, chunk):
+        stop = min(start + chunk, n)
+        hits = np.flatnonzero(mask_fn(flat_a[start:stop], flat_b[start:stop]))
+        for h in hits:
+            yield start + int(h)
+            found += 1
+            if limit is not None and found >= limit:
+                return
+
+
 def _all_elements_are_floats(arr) -> bool:
     """
     Check if all elements in an object-dtype array/series are floats.
@@ -2036,24 +2054,29 @@ class Diff:
                 flat_a_orig = val_a.ravel()
                 flat_b_orig = val_b.ravel()
 
-                for i in range(len(flat_a)):
-                    a_val, b_val = flat_a[i], flat_b[i]
+                # Locate differing elements vectorized (same semantics as
+                # _scalars_equal: NaN == NaN, rtol/atol), chunk by chunk, and
+                # stop once enough are found. A per-element Python loop here
+                # took ~12 s for one changed element of a 30M-element array.
+                for i in _iter_diff_indices(
+                    flat_a, flat_b,
+                    lambda x, y: _array_diff_mask(x, y, self.rtol, self.atol),
+                    self.max_diffs_per_container,
+                ):
+                    idx = np.unravel_index(i, val_a.shape)
+                    idx_tuple = tuple(int(x) for x in idx)
 
-                    if not _scalars_equal(a_val, b_val, self.rtol, self.atol):
-                        idx = np.unravel_index(i, val_a.shape)
-                        idx_tuple = tuple(int(x) for x in idx)
+                    children[f"[{idx_tuple}]"] = ValueComparison(
+                        status="different",
+                        value1=flat_a_orig[i],
+                        value2=flat_b_orig[i],
+                        message=f"Array values mismatch at {path}[{idx_tuple}]: {flat_a_orig[i]} vs {flat_b_orig[i]}",
+                    )
 
-                        children[f"[{idx_tuple}]"] = ValueComparison(
-                            status="different",
-                            value1=flat_a_orig[i],
-                            value2=flat_b_orig[i],
-                            message=f"Array values mismatch at {path}[{idx_tuple}]: {flat_a_orig[i]} vs {flat_b_orig[i]}",
-                        )
-
-                        diff_count += 1
-                        if diff_count >= self.max_diffs_per_container:
-                            truncated = True
-                            break
+                    diff_count += 1
+                    if diff_count >= self.max_diffs_per_container:
+                        truncated = True
+                        break
             else:
                 # Iterate to find specific differences
                 # Use _compare_values() to properly handle floats with tolerance even in object dtype arrays
@@ -2062,7 +2085,17 @@ class Diff:
                 flat_a_orig = val_a.ravel()
                 flat_b_orig = val_b.ravel()
 
-                for i in range(len(flat_a)):
+                if flat_a.dtype == np.object_ or flat_b.dtype == np.object_:
+                    candidates = range(len(flat_a))
+                else:
+                    # Non-object dtypes: elements that compare equal produce no
+                    # difference, so only vectorized != candidates are checked
+                    # (each still confirmed by _compare_values below).
+                    candidates = _iter_diff_indices(
+                        flat_a, flat_b, lambda x, y: np.asarray(x != y), None
+                    )
+
+                for i in candidates:
                     idx = np.unravel_index(i, val_a.shape)
                     idx_tuple = tuple(int(x) for x in idx)
 
