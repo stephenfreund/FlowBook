@@ -89,9 +89,19 @@ class RerunOverheadCDFData:
     )
     # Per measurement, aligned with total_overhead_ms: how it was measured
     # ("real" rerun or "simulated") and the real rerun's outcome
-    # (unchanged / state_changing / violating / error; "simulated" otherwise).
+    # (unchanged / state_changing / violating; "simulated" otherwise).
     outcomes: List[str] = None
     modes: List[str] = None
+    # Real reruns left out of the lists above, by outcome (see
+    # _rerun_has_timing): {"empty": n, "error": n}.
+    excluded: Dict[str, int] = None
+
+
+def _rerun_has_timing(m: Dict, default_mode: str = "simulated") -> bool:
+    """False for a real rerun that measured no overhead: an empty cell (nothing
+    was rerun) or a cell that raised, after which the kernel restores the
+    pre-cell state and reports no checkpoint/check timing (recorded as 0 ms)."""
+    return not (m.get("mode", default_mode) == "real" and m.get("outcome") in ("empty", "error"))
 
 
 def extract_rerun_overhead_data(
@@ -110,6 +120,7 @@ def extract_rerun_overhead_data(
     check_ms = []
     outcomes = []
     modes = []
+    excluded: Dict[str, int] = {}
 
     for data in raw_data_list:
         rerun = data.get("rerun_overhead")
@@ -120,8 +131,9 @@ def extract_rerun_overhead_data(
         for m in measurements:
             mode = m.get("mode", rerun.get("mode", "simulated"))
             outcome = m.get("outcome") or "simulated"
-            if mode == "real" and outcome == "empty":
-                continue  # cell has no code: nothing was rerun
+            if not _rerun_has_timing(m, rerun.get("mode", "simulated")):
+                excluded[outcome] = excluded.get(outcome, 0) + 1
+                continue
             total_overhead_ms.append(m.get("total_overhead_ms", 0.0))
             checkpoint_ms.append(m.get("checkpoint_ms", 0.0))
             check_ms.append(m.get("check_ms", 0.0))
@@ -144,6 +156,7 @@ def extract_rerun_overhead_data(
         check_ms=check_ms,
         outcomes=outcomes,
         modes=modes,
+        excluded=excluded,
     )
 
 
@@ -151,7 +164,8 @@ def rerun_outcome_summary(data: "RerunOverheadCDFData") -> Dict[str, Dict[str, f
     """Per-outcome count and P50/P95/P99/max of total rerun overhead (ms).
 
     Includes an "all" row. Outcomes come from real reruns (unchanged,
-    state_changing, violating, error) or are "simulated".
+    state_changing, violating) or are "simulated"; real reruns without timing
+    (empty, error) are counted in data.excluded instead.
     """
     import numpy as np
 
@@ -4386,7 +4400,12 @@ def process_v4(
                                     "_comparison", ""
                                 )
                                 # Extract per-notebook rerun data with breakdown
-                                measurements = rerun.get("measurements", [])
+                                measurements = [
+                                    m for m in rerun.get("measurements", [])
+                                    if _rerun_has_timing(m, rerun.get("mode", "simulated"))
+                                ]
+                                if not measurements:
+                                    continue
 
                                 # Build breakdown dict: breakdown[cell_index][iteration] = (ckpt, check)
                                 breakdown: Dict[int, Dict[int, tuple]] = defaultdict(

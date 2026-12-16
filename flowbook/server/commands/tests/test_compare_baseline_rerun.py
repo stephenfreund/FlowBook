@@ -215,6 +215,8 @@ class TestRealRerunMode:
             {"total_overhead_ms": 10.0, "checkpoint_ms": 6.0, "check_ms": 4.0, "mode": "real", "outcome": "unchanged"},
             {"total_overhead_ms": 30.0, "checkpoint_ms": 20.0, "check_ms": 10.0, "mode": "real", "outcome": "violating"},
             {"total_overhead_ms": 0.0, "checkpoint_ms": 0.0, "check_ms": 0.0, "mode": "real", "outcome": "empty"},
+            {"total_overhead_ms": 0.0, "checkpoint_ms": 0.0, "check_ms": 0.0, "mode": "real", "outcome": "error"},
+            {"total_overhead_ms": 0.0, "checkpoint_ms": 0.0, "check_ms": 0.0, "mode": "real", "outcome": "error"},
         ]}}, {"rerun_overhead": {"measurements": [   # old files: no mode/outcome
             {"total_overhead_ms": 5.0, "checkpoint_ms": 3.0, "check_ms": 2.0},
         ]}}]
@@ -222,6 +224,7 @@ class TestRealRerunMode:
         assert data.total_overhead_ms == [10.0, 30.0, 5.0]
         assert data.outcomes == ["unchanged", "violating", "simulated"]
         assert data.modes == ["real", "real", "simulated"]
+        assert data.excluded == {"empty": 1, "error": 2}
         summary = rerun_outcome_summary(data)
         assert summary["all"]["n"] == 3 and summary["violating"]["max"] == 30.0
 
