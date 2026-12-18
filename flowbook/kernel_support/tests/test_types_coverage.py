@@ -99,8 +99,9 @@ class TestValueComparison:
         )
         assert "TOLERANCE BUG DETECTED" not in vc.message
 
-    def test_model_post_init_detects_tolerance_bug(self):
-        """model_post_init detects when floats are marked different but within tolerance."""
+    def test_model_post_init_detects_tolerance_bug(self, monkeypatch):
+        """model_post_init detects when floats are marked different but within tolerance (opt-in check)."""
+        monkeypatch.setenv("FLOWBOOK_CHECK_TOLERANCE", "1")
         # These are within 1e-5 tolerance but marked as 'different'
         vc = ValueComparison(
             status="different",
