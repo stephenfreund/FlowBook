@@ -179,6 +179,16 @@ def _analyze_dataframe_diff(variable: str, children: Dict[str, Any]) -> List[Cha
             changes.extend(index_changes)
             continue
 
+        # Incompatible dtype change of a column (diff.py keys it "['col']._dtype" and leaves the column out of
+        # the value comparison): a write of that column
+        if key.endswith("._dtype"):
+            col_name = _extract_column_name(key[:-len("._dtype")])
+            if col_name and isinstance(child, ValueComparison):
+                modified_cols.add(col_name)
+                changes.append(DtypeChanged(variable=variable, column=col_name,
+                                            old_dtype=str(child.value1), new_dtype=str(child.value2)))
+            continue
+
         # Column key (e.g., "['price']" or "[\"price\"]")
         col_name = _extract_column_name(key)
         if col_name:
@@ -226,8 +236,9 @@ def _analyze_series_diff(variable: str, children: Dict[str, Any]) -> List[Change
                         new_dtype=new_dtype,
                     )
                 )
-        elif isinstance(child, ValueComparison) and child.status == "different":
-            # Value changed in the series
+        elif (isinstance(child, ValueComparison) and child.status == "different") or isinstance(child, CompoundDiff):
+            # Value changed in the series (elements that are lists, arrays, dicts, objects or complex numbers
+            # compare as a CompoundDiff)
             changes.append(ValueChanged(variable=variable))
             break  # One ValueChanged is enough
 

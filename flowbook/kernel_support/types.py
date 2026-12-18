@@ -14,6 +14,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional, Union, Forward
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import traceback
 import math
+import os
 
 
 class PathComponent(ABC):
@@ -100,8 +101,9 @@ class ValueComparison(BaseModel):
         This helps diagnose bugs where tolerance parameters aren't being
         properly applied in the comparison logic.
         """
-        # Only check if status is "different" (not "close")
-        if self.status != "different":
+        # Only check if status is "different" (not "close"). Off unless FLOWBOOK_CHECK_TOLERANCE=1: the kernel's
+        # diffs use atol=rtol=0, so every tiny float difference would get this note and a stack trace.
+        if self.status != "different" or os.environ.get("FLOWBOOK_CHECK_TOLERANCE") != "1":
             return
 
         # Check if both values are float-like

@@ -1159,7 +1159,7 @@ class ReproducibilityEnforcer:
         _new_vars = set()
         if current_diff.differences:
             for var_name, diff_node in current_diff.differences.items():
-                if isinstance(diff_node, ValueComparison) and diff_node.value1 is None:
+                if isinstance(diff_node, ValueComparison) and diff_node.message == "Variable was added":
                     _new_vars.add(var_name)
 
         unrecoverable_changed_vars = (
@@ -2781,11 +2781,12 @@ def _extract_change_descriptions(
         if isinstance(diff_node, CompoundDiff):
             # Look for shape/size/index changes in children
             for key, child in diff_node.children.items():
-                if key == "._shape" and isinstance(child, ValueComparison):
+                # the structural keys diff.py produces (ndarray, list/tuple, Series, DataFrame)
+                if key == "_shape" and isinstance(child, ValueComparison):
                     changes.append(f"Shape: {child.value1} → {child.value2}")
-                elif key == "._len" and isinstance(child, ValueComparison):
+                elif key in ("_length", "_structural_len", "_structural_rows") and isinstance(child, ValueComparison):
                     changes.append(f"Length: {child.value1} → {child.value2}")
-                elif key == "._columns" and isinstance(child, ValueComparison):
+                elif key == "_structural_columns" and isinstance(child, ValueComparison):
                     # Don't duplicate if we already reported column changes
                     if not cols:
                         changes.append(f"Columns changed")

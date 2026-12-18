@@ -1773,7 +1773,8 @@ class Diff:
             # Use flexible comparison for elements
             elem_diff = self._compare_values(lst_val, arr_val, f"{path}[{i}]")
             if elem_diff:
-                message = elem_diff.message
+                # a CompoundDiff (complex or container elements) has no message
+                message = elem_diff.message if isinstance(elem_diff, ValueComparison) else ""
                 # Return first difference found
                 idx = np.unravel_index(i, arr.shape)
                 idx_tuple = tuple(int(x) for x in idx)
@@ -3737,13 +3738,10 @@ class Diff:
 
         obj_diff = self._compare_values(val_a.obj, val_b.obj, f"{path}.obj")
         if obj_diff:
-            # _compare_values returns DiffNode now, extract message for legacy
+            # _compare_values returns a DiffNode (ValueComparison or CompoundDiff); this function returns a str
             if isinstance(obj_diff, ValueComparison):
                 return obj_diff.message
-            elif isinstance(obj_diff, dict):
-                # Compound diff - just indicate there's a difference
-                return f"GroupBy data mismatch at {path}.obj"
-            return obj_diff
+            return f"GroupBy data mismatch at {path}.obj"
 
         # Compare the grouper (excluding cache)
         if not hasattr(val_a, "_grouper") or not hasattr(val_b, "_grouper"):
