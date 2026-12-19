@@ -487,7 +487,7 @@ the memo transfer (§9.1–§9.2): `apply_memo` is called after checkpoint and r
 `_apply_restore_memo`). Structural `TrackingData` fields and their WriteLoc conversion (§12.2). [Inst-Delete]
 through `handle_delete` (forward plus backward, variable-level). `WRITE_OVERLAP` reasons (§11).
 
-### 9.4 `CONFLICT_RELATION.md`
+### 9.3 `CONFLICT_RELATION.md`
 
 This is the companion document cited by `locations.py` (lines 15, 403 and 614) and `test_typed_predicates.py`. It
 explains the five location types and the `▷`/`▷▷` matrices.
@@ -511,9 +511,9 @@ explains the five location types and the `▷`/`▷▷` matrices.
 | CR-7 | `Var(x)` vs `Col(d,c)` write-write overlap "is caught by the read overlap path because the read set always contains `Var("df")`". | That holds for ForwardStale against readers. It does **not** hold for the last-writer search in BackwardStale, which uses `▷▷` alone. | This is exactly the gap behind **AUDIT-3**. The doc's argument covers forward staleness only. |
 | CR-8 | "False Positives" section lists only `Cols`/`Rows` conflation. | — | It does not mention false *negatives*. The location model is only sound if column reads are recorded completely (FD-9, T1). The doc should state that obligation. |
 
-### 9.3 Recommended actions
+### 9.4 Recommended actions
 1. Keep `FORMAL_DEVELOPMENT.md` and `CONFLICT_RELATION.md` on the main line (both restored on this branch), and
-   fix the items in §9.4.
+   fix the items in §9.3.
 2. Make the supplement the source of truth for §1–§6: adopt its predicate names, Def. 2.2, Progress, and a pointer
    to `lean-proofs/`. Keep §8–§12 as the "refinement" layer, and add the FD-9 coverage obligation that links them.
 3. Fix supplement Figs. 8/9 insert notation (FD-5) and the Delete proof prose (FD-6).
