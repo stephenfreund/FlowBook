@@ -39,6 +39,7 @@ from flowbook.kernel.changes import (
     ColumnRemoved,
     DtypeChanged,
     IndexChanged,
+    FrameMetadataChanged,
     RowsAdded,
     RowsRemoved,
     ValueChanged,
@@ -171,6 +172,11 @@ def _analyze_dataframe_diff(variable: str, children: Dict[str, Any]) -> List[Cha
         # Structural index changes
         if key == "_structural_index":
             changes.append(IndexChanged(variable=variable))
+            continue
+
+        # Column-axis metadata (columns.name, attrs): a write of Cols(df)
+        if key in ("_columns_meta", "_attrs"):
+            changes.append(FrameMetadataChanged(variable=variable, what=key.lstrip("_")))
             continue
 
         # Index changes (from diff, could be row add/remove or label change)
@@ -523,6 +529,9 @@ def changes_to_write_locs(
         elif isinstance(change, IndexChanged):
             q = get_qualifier(change.variable, namespace, stable_map)
             locs.add(WriteLoc.rows(change.variable, qualifier=q))
+        elif isinstance(change, FrameMetadataChanged):
+            q = get_qualifier(change.variable, namespace, stable_map)
+            locs.add(WriteLoc.cols(change.variable, qualifier=q))
         elif isinstance(change, DtypeChanged):
             q = get_qualifier(change.variable, namespace, stable_map)
             locs.add(WriteLoc.col(q, change.column))

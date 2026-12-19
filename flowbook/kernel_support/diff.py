@@ -169,6 +169,11 @@ import math
 # Import immutable kinds for fast path in object column comparison
 from flowbook.kernel_support.deepcopy import _IMMUTABLE_INFERRED_KINDS, are_primitive_containers_equal
 
+# Object-column kinds the Series diff records directly. "mixed-integer" may
+# hold lists or dicts, so deepcopy no longer treats it as immutable, but for a
+# diff the element-wise != already decided which elements differ.
+_DIFF_FAST_KINDS = _IMMUTABLE_INFERRED_KINDS | {"mixed-integer"}
+
 from flowbook.kernel_support.structural_tracking import StructuralTrackingMode
 from flowbook.kernel_support import cudf_compat
 from flowbook.kernel_support.types import (
@@ -1016,6 +1021,7 @@ class Diff:
         column_rbw: Optional[Dict[str, Set[str]]] = None,
         structural_reads: Optional[Dict[str, Set[str]]] = None,
         structural_mode: StructuralTrackingMode = StructuralTrackingMode.OFF,
+        exact: bool = False,
     ):
         """
         Initialize the Diff comparator.
@@ -1046,6 +1052,11 @@ class Diff:
                        - OFF: Ignore structural reads, use standard LEQ behavior
                        - WARN: Track structural changes as warnings but don't fail
                        - ENFORCE: Treat structural changes as differences when attributes were read
+            exact: If True, report any difference that can change printed or
+                   serialized output even when ``==`` holds (AUDIT-13): exact
+                   scalar types (1 vs 1.0, int vs np.int64), the sign of zero,
+                   dict key order, and pandas index/columns names, index dtype
+                   and ``attrs``. Used for checkpoint diffs.
 
         Example:
             >>> # Default behavior - reports close values
@@ -1069,6 +1080,7 @@ class Diff:
         self.column_rbw = column_rbw or {}
         self.structural_reads = structural_reads or {}
         self.structural_mode = structural_mode
+        self.exact = exact
         # Track object identities to ensure pointer structure matches
         self.id_map_a = {}  # Maps id(obj_a) -> canonical_id
         self.id_map_b = {}  # Maps id(obj_b) -> canonical_id
@@ -1410,7 +1422,7 @@ class Diff:
             if type_a_category != type_b_category:
                 # Different type categories (e.g., int vs str, int vs float)
                 # In non-strict mode, check if types are compatible (e.g., int vs float)
-                if not self.strict:
+                if not self.strict and not self.exact:
                     is_compatible, compat_type = self._types_compatible(val_a, val_b)
                     if is_compatible:
                         # Use flexible comparison for compatible types
@@ -1432,6 +1444,13 @@ class Diff:
                     value1=val_a,
                     value2=val_b,
                     message=f"Type category mismatch at {path}: {type_a_category} vs {type_b_category} ({type(val_a).__name__} vs {type(val_b).__name__})",
+                )
+            if self.exact and type(val_a) is not type(val_b):
+                return ValueComparison(
+                    status="different",
+                    value1=val_a,
+                    value2=val_b,
+                    message=f"Type mismatch at {path}: {type(val_a).__name__} vs {type(val_b).__name__}",
                 )
             # Same type category - continue to value comparison below
         else:
@@ -1467,7 +1486,7 @@ class Diff:
                     )
 
                 # In non-strict mode, check if types are compatible
-                if not self.strict:
+                if not self.strict and not self.exact:
                     is_compatible, compat_type = self._types_compatible(val_a, val_b)
                     if is_compatible:
                         # Use flexible comparison for compatible types
@@ -1832,6 +1851,13 @@ class Diff:
 
         # Check exact equality first (fast path for rtol=atol=0)
         if val_a == val_b:
+            if self.exact and val_a == 0 and math.copysign(1.0, val_a) != math.copysign(1.0, val_b):
+                return ValueComparison(
+                    status="different",
+                    value1=val_a,
+                    value2=val_b,
+                    message=f"Float sign-of-zero mismatch at {path}: {val_a} vs {val_b}",
+                )
             return None  # Exactly equal
 
         # If zero tolerance, no need to check further
@@ -2029,6 +2055,9 @@ class Diff:
             try:
                 if _is_floating_dtype(val_a.dtype) or (isinstance(val_a.dtype, np.dtype) and np.issubdtype(val_a.dtype, np.complexfloating)):
                     if _arrays_equal(val_a, val_b, self.rtol, self.atol, equal_nan=True):
+                        signed = self._signed_zero_diff(val_a, val_b, path)
+                        if signed is not None:
+                            return signed
                         return None  # Arrays are equal
                 else:
                     if np.array_equal(val_a, val_b):
@@ -2094,7 +2123,7 @@ class Diff:
             )):
                 # Fast vectorized check for floats
                 if _arrays_equal(val_a_cmp, val_b_cmp, self.rtol, self.atol, equal_nan=True):
-                    return None  # Arrays are equal
+                    return self._signed_zero_diff(val_a, val_b, path)  # None if equal
             else:
                 # Fast vectorized check for other types
                 if np.array_equal(val_a_cmp, val_b_cmp):
@@ -2178,7 +2207,68 @@ class Diff:
 
         if children:
             return CompoundDiff(source_type="array", children=children, truncated=truncated)
-        return None
+        return self._signed_zero_diff(val_a, val_b, path)
+
+    def _signed_zero_diff(self, val_a, val_b, path: str) -> Optional[DiffNode]:
+        """In exact mode, report real float arrays equal by ``==`` whose zeros differ in sign."""
+        if not self.exact:
+            return None
+        try:
+            if not (isinstance(val_a.dtype, np.dtype) and np.issubdtype(val_a.dtype, np.floating)):
+                return None
+            sa, sb = np.signbit(val_a), np.signbit(val_b)
+            if np.array_equal(sa, sb):
+                return None
+            idx = tuple(int(x) for x in np.unravel_index(int(np.argmax(sa != sb)), val_a.shape))
+        except Exception:
+            return None
+        return CompoundDiff(source_type="array", children={
+            f"[{idx}]": ValueComparison(
+                status="different", value1=val_a[idx], value2=val_b[idx],
+                message=f"Array sign-of-zero mismatch at {path}[{idx}]",
+            )}, truncated=False)
+
+    @staticmethod
+    def _same_attrs(a: dict, b: dict) -> bool:
+        ka = [k for k in a if k != "_flowbook_provenance"]
+        kb = [k for k in b if k != "_flowbook_provenance"]
+        if ka != kb:
+            return False
+        try:
+            return all(bool(a[k] == b[k]) if not isinstance(a[k], np.ndarray) else np.array_equal(a[k], b[k])
+                       for k in ka)
+        except Exception:
+            return all(a[k] is b[k] for k in ka)
+
+    def _frame_meta_children(self, val_a, val_b, path: str) -> Dict[str, DiffNode]:
+        """Exact mode: metadata ``==``/``.equals`` ignores (index names and dtype,
+        columns names, attrs). Keys map to Rows/Cols writes in change_detector."""
+        out: Dict[str, DiffNode] = {}
+        if not self.exact:
+            return out
+        try:
+            ia, ib = val_a.index, val_b.index
+            if list(ia.names) != list(ib.names) or ia.dtype != ib.dtype:
+                out["_structural_index"] = ValueComparison(
+                    status="different", value1=(list(ia.names), str(ia.dtype)),
+                    value2=(list(ib.names), str(ib.dtype)),
+                    message=f"Index name/dtype changed at {path}",
+                )
+            if isinstance(val_a, pd.DataFrame):
+                ca, cb = val_a.columns, val_b.columns
+                if list(ca.names) != list(cb.names):
+                    out["_columns_meta"] = ValueComparison(
+                        status="different", value1=list(ca.names), value2=list(cb.names),
+                        message=f"Columns name changed at {path}",
+                    )
+            if not self._same_attrs(getattr(val_a, "attrs", {}) or {}, getattr(val_b, "attrs", {}) or {}):
+                out["_attrs"] = ValueComparison(
+                    status="different", value1=dict(val_a.attrs), value2=dict(val_b.attrs),
+                    message=f"attrs changed at {path}",
+                )
+        except Exception:
+            pass
+        return out
 
     def _compare_series(
         self, val_a: pd.Series, val_b: pd.Series, path: str
@@ -2191,7 +2281,7 @@ class Diff:
         Structural tracking: When structural_mode is WARN or ENFORCE and structural reads
         were made on this Series, changes to structure (length, index) are reported.
         """
-        children: Dict[str, DiffNode] = {}
+        children: Dict[str, DiffNode] = self._frame_meta_children(val_a, val_b, path)
         truncated = False
 
         # Check for structural changes (length)
@@ -2363,7 +2453,7 @@ class Diff:
                 # Skip _compare_values dispatch overhead and record diffs directly
                 if val_a_cmp.dtype == object and len(diff_indices) > 0:
                     kind = infer_dtype(val_a_cmp, skipna=True)
-                    if kind in _IMMUTABLE_INFERRED_KINDS:
+                    if kind in _DIFF_FAST_KINDS:
                         with timer(key="diff:series_immutable_fast_path", message=f"[diff] Series immutable fast path ({kind}, {len(diff_indices)} diffs)"):
                             # Direct recording without dispatch - much faster for large diffs
                             truncated = len(diff_indices) > self.max_diffs_per_container
@@ -2576,18 +2666,21 @@ class Diff:
         # equality check before column-by-column comparison.
         # ======================================================================
 
+        meta = self._frame_meta_children(val_a, val_b, path)
         if (val_a.shape == val_b.shape and
             val_a.columns.equals(val_b.columns) and
             val_a.index.equals(val_b.index)):
             try:
                 # Try fast equality check for all columns at once
                 if self._fast_dataframe_equal(val_a, val_b, path):
+                    if meta:
+                        return CompoundDiff(source_type="dataframe", children=meta, truncated=False)
                     return None  # DataFrames are equal, no differences
             except Exception:
                 pass  # Fall through to detailed comparison
         # ======================================================================
 
-        children: Dict[str, DiffNode] = {}
+        children: Dict[str, DiffNode] = dict(meta)
         truncated = False
         total_diff_count = 0
 
@@ -4106,6 +4199,15 @@ class Diff:
                 if diff_count >= self.max_diffs_per_container:
                     truncated = True
                     break
+
+        if (self.exact and not children and keys_a == keys_b
+                and not all(ka == kb for ka, kb in zip(val_a.keys(), val_b.keys()))):
+            children["_key_order"] = ValueComparison(
+                status="different",
+                value1=list(val_a.keys()),
+                value2=list(val_b.keys()),
+                message=f"Dict key order changed at {path}",
+            )
 
         if children:
             return CompoundDiff(source_type="dict", children=children, truncated=truncated)

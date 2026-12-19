@@ -197,6 +197,8 @@ RecoverableMutation(W, i)  ≝  diff(preᵢ, Σ) ⊆ Wᵢ ∪ ColWᵢ
 
 - **RecoverableMutation**: All mutations detected by the diff must be recoverable — either the variable was rebound (in Wᵢ) or the column was tracked (in ColWᵢ). In-place mutations not in either set are unrecoverable errors.
 
+  The diff is *exact* (`Diff(exact=True)` in `MemoryCheckpoint.diff`): it reports any change that can alter printed or serialized output even when `==` holds — scalar type (`1` vs `1.0` vs `np.int64`), the sign of zero, dict key order, and pandas index names, index dtype (a `Rows(d)` write), `columns.name` and `attrs` (a `Cols(d)` write). A diff truncated for a variable the cell rebinds is not an error: the rebinding is a whole-variable write. Taking a checkpoint never modifies the live namespace.
+
 ### 3.3 Staleness Predicates
 
 These predicates determine when cells become stale:
@@ -690,7 +692,9 @@ StableIdMap and the deep alias index (`_build_alias_index` in
   or two dicts sharing a nested list). These are different objects with
   different `loc_id`s — the ▷ relation correctly sees them as unrelated.
   But in-place mutation through one affects the other, so the diff step
-  must examine both. The deep alias index ensures this.
+  must examine both. The deep alias index ensures this. It also looks
+  through callables that hold objects: a bound method's `__self__` and a
+  `functools.partial`'s func, args and keywords (`_callable_referents`).
 
 Neither mechanism subsumes the other. StableIdMap cannot detect shared
 internals between different objects. Deep alias detection cannot make ▷
@@ -952,7 +956,7 @@ provenance-based injection.
 
 ### 12.3 DataFrameProvenance (Reporting Only)
 
-`DataFrameProvenance` still exists in `df.attrs['_flowbook_provenance']` for reporting
+`DataFrameProvenance` still exists, in a side table keyed by frame identity, for reporting
 which cell first caused each structural effect, but it is no longer used for conflict
 detection. Structural conflicts are fully handled by the TrackingData-based WriteLocs
 described above.
@@ -967,10 +971,12 @@ described above.
 | `row_mutators`   | `set[cell_id]`      | Cells that mutated the row count             |
 | `index_mutators` | `set[cell_id]`      | Cells that mutated the index                 |
 
-**Storage:** Provenance lives in `df.attrs`, which is automatically preserved by
-`df.copy(deep=False)` (used by the checkpoint system's deepcopy), `df.copy()`, and
-aliasing. Each copy gets an independent `DataFrameProvenance` via `__copy__`/`__deepcopy__`,
-so mutations to one do not affect others.
+**Storage:** Provenance lives in a module-level side table in `column_provenance.py`
+(`_SIDE_TABLE`: `id(df)` → weak reference + store), never in `df.attrs`. Storing it in
+`attrs` leaked into user-visible state: `df.attrs` listings, `to_parquet` (the object is
+not JSON-serializable) and `attrs` propagation (AUDIT-19). It follows object identity, so
+aliases share it and copies (including checkpoint restores) start without it. Nothing on
+the conflict-detection path reads it.
 
 ### 12.4 Formal Integration
 
@@ -994,9 +1000,9 @@ These are the same predicates from §10 — no additional `Σ` parameter is need
 | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pd.read_csv()` → `df['x'] = 5`   | `record_var_write` sets all CSV columns to cell A. `record_column_write` sets `x` to cell C. WriteLoc for `x` correctly attributed to cell C only.          |
 | `df = df.merge(...)`              | New DataFrame → `record_var_write` creates fresh provenance. Prior provenance discarded.                                                                    |
-| Checkpoint restore                | `df.copy(deep=False)` preserves `.attrs`. `DataFrameProvenance.__copy__` creates isolated copy. Provenance survives rollback.                               |
+| Checkpoint restore                | Restored frames are new objects without provenance (reporting only; conflict detection does not use it).                                                   |
 | Cell movement/deletion            | Origin references cell_id of a moved/deleted cell. Predicates look up cell position — if not found, cell is skipped. Provenance becomes stale but harmless. |
-| Aliasing (`X = df`)               | Same object, same `.attrs` → provenance shared. Correct.                                                                                                    |
+| Aliasing (`X = df`)               | Same object, same side-table entry → provenance shared. Correct.                                                                                            |
 | `df.assign(x=val)`                | Returns new DataFrame → `record_var_write` covers it.                                                                                                       |
 | Column deleted then recreated     | `record_column_delete` records deleter and clears col_origin. Next `record_column_write` sets new origin.                                                   |
 | Idempotent row mutation (re-exec) | `row_mutators` is a set — adding the same cell_id again is a no-op. Provenance persists correctly.                                                          |

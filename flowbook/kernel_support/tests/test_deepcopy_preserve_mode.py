@@ -191,7 +191,9 @@ class TestImmutableInferredKinds:
 
     def test_integer_in_set(self):
         assert "integer" in _IMMUTABLE_INFERRED_KINDS
-        assert "mixed-integer" in _IMMUTABLE_INFERRED_KINDS
+        # "mixed-integer" is ints mixed with anything else, lists included
+        # ([1, 'a', [1, 2]]), so it must take the element-wise check
+        assert "mixed-integer" not in _IMMUTABLE_INFERRED_KINDS
 
     def test_floating_in_set(self):
         assert "floating" in _IMMUTABLE_INFERRED_KINDS

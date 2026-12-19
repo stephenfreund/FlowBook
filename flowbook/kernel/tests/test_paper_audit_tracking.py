@@ -224,7 +224,6 @@ def test_bash_cell_magic_file_write_tracked(nb, tmp_path, monkeypatch):
 # 5. DataFrame metadata mutations / provenance leak
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="T10: index.name/attrs mutation accepted with W=empty")
 @pytest.mark.parametrize("w1,w2,reader", [
     ("df.index.name = 'n1'", "df.index.name = 'n2'", "print(df.index.name)"),
     ("df.attrs['unit'] = 'cm'", "df.attrs['unit'] = 'mm'", "print(df.attrs.get('unit'))"),

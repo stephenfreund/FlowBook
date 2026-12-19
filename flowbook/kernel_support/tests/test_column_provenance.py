@@ -352,11 +352,14 @@ class TestCopyIsolation:
         DataFrameProvenanceTracker.record_column_write(df2, "x", "cell2")
         assert "x" not in DataFrameProvenanceTracker.get_origins(df)
 
-    def test_pandas_copy_preserves_origins(self):
+    def test_pandas_copy_starts_without_origins(self):
+        """Provenance follows object identity, not attrs (AUDIT-19): a copy has none."""
         df = pd.DataFrame({"a": [1]})
         DataFrameProvenanceTracker.record_var_write(df, "cell1")
         df2 = df.copy()
-        assert DataFrameProvenanceTracker.get_origins(df2) == {"a": "cell1"}
+        assert DataFrameProvenanceTracker.get_origins(df2) == {}
+        assert DataFrameProvenanceTracker.get_origins(df) == {"a": "cell1"}
+        assert df.attrs == {} and df2.attrs == {}
 
     def test_aliasing_shares_origins(self):
         df = pd.DataFrame({"a": [1]})
@@ -388,7 +391,7 @@ class TestCopyIsolationFull:
         assert not DataFrameProvenanceTracker.is_row_mutator(df, "cell2")
         assert DataFrameProvenanceTracker.is_row_mutator(df2, "cell2")
 
-    def test_copy_preserves_all_provenance(self):
+    def test_copy_does_not_carry_provenance(self):
         df = pd.DataFrame({"a": [1], "b": [2]})
         DataFrameProvenanceTracker.record_var_write(df, "cell1")
         DataFrameProvenanceTracker.record_column_delete(df, "b", "cell2")
@@ -397,11 +400,12 @@ class TestCopyIsolationFull:
         DataFrameProvenanceTracker.record_index_mutation(df, "cell5")
 
         df2 = df.copy()
-        assert DataFrameProvenanceTracker.get_origins(df2) == {"a": "cell1"}
-        assert DataFrameProvenanceTracker.is_column_deleted_by(df2, "b", "cell2")
-        assert DataFrameProvenanceTracker.is_dtype_changed_by(df2, "a", "cell3")
-        assert DataFrameProvenanceTracker.is_row_mutator(df2, "cell4")
-        assert DataFrameProvenanceTracker.is_index_mutator(df2, "cell5")
+        assert DataFrameProvenanceTracker.get_provenance(df2) is None
+        assert DataFrameProvenanceTracker.get_origins(df) == {"a": "cell1"}
+        assert DataFrameProvenanceTracker.is_column_deleted_by(df, "b", "cell2")
+        assert DataFrameProvenanceTracker.is_dtype_changed_by(df, "a", "cell3")
+        assert DataFrameProvenanceTracker.is_row_mutator(df, "cell4")
+        assert DataFrameProvenanceTracker.is_index_mutator(df, "cell5")
 
 
 class TestEdgeCases:

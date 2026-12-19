@@ -226,8 +226,6 @@ def test_rejection_metadata_reports_current_stale_cells(notebook):
     assert "N" in s.stale
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-11: restoring a checkpoint deletes variables that "
-                                       "could not be checkpointed (generators, iterators, ...)")
 def test_uncopyable_variable_survives_unrelated_error(notebook):
     s = notebook({"A": "g = (i for i in range(3))",
                   "K": "print('g' in list(get_ipython().user_ns.keys()))",

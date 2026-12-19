@@ -900,6 +900,7 @@ from __future__ import annotations
 
 import os
 import time
+import functools
 import types
 from typing import Any, Dict, List, Optional, Set
 
@@ -1279,6 +1280,29 @@ _SLOW_OBJECT_DTYPE_THRESHOLD = int(
 )
 
 
+
+def _callable_referents(obj: Any):
+    """Objects a callable holds on to, for alias detection (AUDIT-14).
+
+    A bound method (``L.append``, ``obj.method``) holds its ``__self__`` and a
+    ``functools.partial`` holds its func, args and keywords: calling either
+    mutates those objects, so they alias the variables that name them.
+    Returns a list of (path suffix, value) or None if ``obj`` is not such a
+    callable.
+    """
+    if isinstance(obj, functools.partial):
+        refs = [(".func", obj.func)]
+        refs += [(f".args[{i}]", a) for i, a in enumerate(obj.args)]
+        refs += [(f".keywords[{k!r}]", v) for k, v in (obj.keywords or {}).items()]
+        return refs
+    if isinstance(obj, (types.MethodType, types.BuiltinMethodType)):
+        owner = getattr(obj, "__self__", None)
+        if owner is None or isinstance(owner, (types.ModuleType, type)):
+            return None
+        return [(".__self__", owner)]
+    return None
+
+
 def _collect_reachable_ids_with_paths(
     obj: Any,
     path: str,
@@ -1307,6 +1331,13 @@ def _collect_reachable_ids_with_paths(
 
     # Skip numpy scalar types
     if isinstance(obj, (np.integer, np.floating, np.complexfloating, np.bool_)):
+        return
+
+    refs = _callable_referents(obj)
+    if refs is not None:
+        visited.add(obj_id)
+        for suffix, v in refs:
+            _collect_reachable_ids_with_paths(v, path + suffix, visited, id_to_path)
         return
 
     # Skip singleton types (classes, functions, modules, etc.)
@@ -1476,6 +1507,13 @@ def _collect_reachable_ids(obj: Any, visited: Set[int]) -> None:
 
     # Skip numpy scalar types
     if isinstance(obj, (np.integer, np.floating, np.complexfloating, np.bool_)):
+        return
+
+    refs = _callable_referents(obj)
+    if refs is not None:
+        visited.add(obj_id)
+        for _suffix, v in refs:
+            _collect_reachable_ids(v, visited)
         return
 
     # Skip singleton types (classes, functions, modules, etc.)
@@ -1670,6 +1708,12 @@ class MemoryCheckpoint:
         # Path tracking for alias logging: maps (var_name, obj_id) -> path string
         self._id_to_paths: Dict[int, Dict[str, str]] = {}
         self._alias_index_built: bool = False
+
+        # Names that were bound but could not be copied (generators, open
+        # files, ...) mapped to the id of the object they were bound to. A
+        # restore leaves such a binding alone while it still holds that object
+        # (AUDIT-11); set by MemoryCheckpoints.save / save_incremental.
+        self._uncopied_ids: Dict[str, int] = {}
 
     def materialized_ns(self, keys: "set[str] | None" = None) -> dict[str, Any]:
         """user_ns plus DataFrame subsets reconstructed from their relations.
@@ -1940,6 +1984,7 @@ class MemoryCheckpoint:
                 report_close=False,
                 atol=0,
                 rtol=0,
+                exact=True,
                 use_leq=use_leq,
                 column_rbw=column_rbw,
                 structural_reads=structural_reads or {},
@@ -2443,6 +2488,9 @@ class MemoryCheckpoints:
             self.saved[name] = MemoryCheckpoint(
                 name, cp, cudf_origins, original_ids, df_subset_relations
             )
+            self.saved[name]._uncopied_ids = {
+                k: id(user_ns[k]) for k in removed if k in user_ns
+            }
 
         if self.sanity_check:
             with timer(key="checkpoint:sanity_check", message="Running sanity check"):
@@ -2597,6 +2645,9 @@ class MemoryCheckpoints:
                     removed[k] = get_type_model(checkpointable_values[k])
 
             self.saved[name] = MemoryCheckpoint(name, cp, cudf_origins, original_ids)
+            self.saved[name]._uncopied_ids = {
+                k: id(user_ns[k]) for k in removed if k in user_ns
+            }
 
         if self.sanity_check:
             with timer(key="checkpoint:sanity_check", message="Running sanity check"):
@@ -2708,7 +2759,8 @@ class MemoryCheckpoints:
         Restore a checkpoint to the namespace.
 
         Clears all checkpointable variables from the namespace and replaces
-        them with deep copies from the checkpoint. DataFrame subsets stored
+        them with deep copies from the checkpoint, except bindings that could
+        not be copied at save time and still hold the same object. DataFrame subsets stored
         as relations are reconstructed from their parent DataFrames.
 
         Args:
@@ -2721,7 +2773,14 @@ class MemoryCheckpoints:
         cp = self.saved[name]
         checkpointable_vars = self.checkpointable_vars(user_ns)
 
-        for k in checkpointable_vars.keys():
+        # Keep bindings that could not be copied when the checkpoint was taken
+        # and still hold the same object: deleting them would lose state the
+        # rollback cannot bring back (AUDIT-11). Everything else checkpointable
+        # is replaced, which also removes names the failed cell created.
+        uncopied = getattr(cp, "_uncopied_ids", {})
+        for k, v in checkpointable_vars.items():
+            if k in uncopied and uncopied[k] == id(v) and k not in cp.user_ns:
+                continue
             del user_ns[k]
 
         # Deep copy the checkpoint before restoring to keep the checkpoint pristine

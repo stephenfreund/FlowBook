@@ -2,7 +2,7 @@
 Paper-conformance audit: checkpoint, diff and rollback regression tests.
 
 Each test asserts the behavior the paper requires (Sections 4.1, 4.3, 4.4) and
-is a strict xfail today; see AUDIT_REPORT.md (AUDIT-13 .. AUDIT-19).
+was a strict xfail before Phase 2 of FIX_PLAN.md; see AUDIT_REPORT.md (AUDIT-13 .. AUDIT-19).
 """
 import functools
 import os
@@ -74,7 +74,6 @@ IN_PLACE_CASES = {
 }
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-13/14: in-place mutation undetected by the diff (==-equal values, key order, -0.0, index/columns name, attrs) or by the alias walk (bound methods, partials)")
 @pytest.mark.parametrize("case", sorted(IN_PLACE_CASES))
 def test_undetected_in_place_mutation(notebook, case):
     rejected, first, again, clean, fresh = _mutate_then_reread(notebook, *IN_PLACE_CASES[case])
@@ -84,7 +83,7 @@ def test_undetected_in_place_mutation(notebook, case):
     assert rejected, "in-place mutation of earlier-allocated data must be rejected (§4.1)"
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-13: Diff(strict=False) and == comparison treat 1/1.0, 0.0/-0.0, reordered dicts and renamed indexes as unchanged")
+
 def test_unit_diff_misses_equal_but_different_values():
     """Unit level: MemoryCheckpoint.diff reports no difference."""
     import numpy as np
@@ -106,7 +105,6 @@ def test_unit_diff_misses_equal_but_different_values():
     assert missed == []
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-14: alias index does not look inside bound methods or functools.partial")
 def test_alias_index_sees_through_bound_methods_and_partials():
     for mk in (lambda L: L.append, lambda L: functools.partial(list.append, L)):
         L = [1]
@@ -115,7 +113,6 @@ def test_alias_index_sees_through_bound_methods_and_partials():
         assert "L" in cps.get("pre").get_aliases_for_vars({"ap"}, log_aliases=False)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-15: restore breaks numpy view aliasing (paper 4.3: checkpoints preserve aliases)")
 def test_rollback_preserves_numpy_view_aliasing(notebook):
     cells = {"G": "import numpy as np\nb = np.zeros(4)\nv = b[:2]",
              "H": "print(np.shares_memory(b, v))",
@@ -130,7 +127,6 @@ def test_rollback_preserves_numpy_view_aliasing(notebook):
     assert cur == fresh                           # today H prints False vs True
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-16: taking a checkpoint converts object columns of the live DataFrame")
 def test_checkpoint_does_not_change_live_object_dtype(notebook):
     s = notebook({
         "A": "import pandas as pd\nfrom decimal import Decimal\n"
@@ -145,7 +141,6 @@ def test_checkpoint_does_not_change_live_object_dtype(notebook):
     assert s.outputs["D"] == str([2**63, 2**63 + 2])              # today: Int64 overflow, negative numbers
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-17: reading an object-dtype Series is reported as UNRECOVERABLE_MUTATION")
 def test_read_of_object_series_is_not_a_mutation(notebook):
     s = notebook({"E": "import pandas as pd\ns2 = pd.Series([1, 2.5], dtype=object)",
                   "F": "print(s2.dtype)"})
@@ -154,7 +149,6 @@ def test_read_of_object_series_is_not_a_mutation(notebook):
     assert s.run("F") == "object"                 # today: 'float64' after rollback
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-18: truncated diffs are reported as UNRECOVERABLE_MUTATION even for rebinding")
 def test_rebinding_with_many_changed_values_is_not_a_mutation(notebook):
     s = notebook({"A": "d = {i: i for i in range(20)}",
                   "B": "d = {i: -i for i in range(20)}",
@@ -168,7 +162,6 @@ def test_rebinding_with_many_changed_values_is_not_a_mutation(notebook):
     assert s.violations["A"] == []
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-19: internal provenance object stored in df.attrs breaks to_parquet and attrs")
 def test_df_attrs_not_polluted_by_provenance(notebook, tmp_path):
     path = str(tmp_path / "repro_attrs.parquet")
     s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1, 2]})\nprint(sorted(df.attrs))",

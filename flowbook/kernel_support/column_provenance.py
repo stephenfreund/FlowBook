@@ -1,8 +1,12 @@
 """
-DataFrame Provenance Tracking via df.attrs.
+DataFrame Provenance Tracking via a side table.
 
 Records which cell first caused each structural change to a DataFrame by
-storing a single DataFrameProvenance object in df.attrs['_flowbook_provenance'].
+storing a single DataFrameProvenance object in a module-level side table
+keyed by the frame's identity (weakly referenced, so it never keeps a frame
+alive). It used to live in ``df.attrs``, which leaked into user-visible state:
+``df.attrs`` listings, ``to_parquet`` (not JSON-serializable) and ``attrs``
+propagation into derived frames (AUDIT-19).
 
 This enables the enforcer to recover the correct WriteLoc types on
 re-execution, where checkpoint diffs may miss idempotent structural changes
@@ -19,13 +23,15 @@ Design:
     - First writer/deleter/changer wins: provenance records the original
       creator so re-execution doesn't overwrite.
     - record_var_write resets ALL provenance (DataFrame was replaced/created).
-    - Provenance travels with the object via df.attrs, surviving
-      copy(deep=False), aliasing, and checkpoint/restore.
+    - Provenance is attached to the object identity: it survives aliasing but
+      not copies (copies, including checkpoint restores, start without it).
+      No production code reads it back today; it is diagnostic state.
     - cudf.pandas proxy DataFrames keep it in a private attribute on the proxy
-      instead (see _provenance_store), which does not travel to copies.
+      (see _provenance_store), which does not travel to copies either.
 """
 
 import copy as copy_module
+import weakref
 from typing import Dict, Optional, Set
 
 import pandas as pd
@@ -38,10 +44,30 @@ PROVENANCE_KEY = '_flowbook_provenance'
 _PROXY_STORE_ATTR = '_flowbook_provenance_store'
 
 
+# id(df) -> (weakref to df, store dict). The weakref callback drops the entry
+# when the frame is collected, so a reused id never sees a stale store.
+_SIDE_TABLE: Dict[int, tuple] = {}
+
+
+def _side_store(df) -> dict:
+    key = id(df)
+    entry = _SIDE_TABLE.get(key)
+    if entry is not None and entry[0]() is df:
+        return entry[1]
+    store: dict = {}
+    try:
+        ref = weakref.ref(df, lambda _r, k=key: _SIDE_TABLE.pop(k, None))
+    except TypeError:
+        return store  # not weak-referenceable: provenance is not kept
+    _SIDE_TABLE[key] = (ref, store)
+    return store
+
+
 def _provenance_store(df) -> dict:
     """The dict that holds a DataFrame's provenance.
 
-    For a pandas DataFrame this is ``df.attrs``. A cudf.pandas proxy DataFrame
+    For a pandas DataFrame this is an entry in the module side table (never
+    ``df.attrs``: AUDIT-19). A cudf.pandas proxy DataFrame
     must not touch ``attrs``: cudf.DataFrame has none, so cudf.pandas converts
     a GPU-backed proxy to pandas to serve it and keeps it on the CPU from then
     on, and every later operation on the frame runs in pandas (it made the
@@ -55,13 +81,13 @@ def _provenance_store(df) -> dict:
             store = {}
             object.__setattr__(df, _PROXY_STORE_ATTR, store)
         return store
-    return df.attrs
+    return _side_store(df)
 
 
 class DataFrameProvenance:
     """All structural provenance for a DataFrame.
 
-    Stored as a single object in df.attrs[PROVENANCE_KEY].
+    Stored as a single object under PROVENANCE_KEY in the frame's side-table store.
     """
 
     __slots__ = (

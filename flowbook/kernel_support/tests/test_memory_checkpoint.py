@@ -1224,8 +1224,9 @@ class TestSingletonTypeSkipping:
         # Modules should be skipped - no IDs collected
         assert len(visited) == 0
 
-    def test_method_objects_skipped(self):
-        """Test that bound method objects are not tracked."""
+    def test_bound_method_reaches_its_instance(self):
+        """A bound method holds its instance: calling it mutates the instance,
+        so the alias walk reaches ``__self__`` (AUDIT-14) but not the function."""
         from flowbook.kernel_support.memory_checkpoint import _collect_reachable_ids
 
         class MyClass:
@@ -1236,8 +1237,8 @@ class TestSingletonTypeSkipping:
         visited = set()
         _collect_reachable_ids(instance.my_method, visited)
 
-        # Bound methods should be skipped
-        assert len(visited) == 0
+        assert id(instance) in visited
+        assert id(MyClass.my_method) not in visited
 
     def test_instance_with_class_reference_no_false_alias(self):
         """Test that instances containing class references don't falsely alias with the class.

@@ -1046,8 +1046,13 @@ class ReproducibilityEnforcer:
                 from flowbook.kernel_support.deepcopy import clear_container_cache
                 clear_container_cache()
 
-        # Check for truncation first
-        truncated_vars = _check_for_truncation(current_diff)
+        # Check for truncation first. A rebound variable (in tracking.writes)
+        # is a whole-variable write Var(x): which keys or columns changed no
+        # longer matters, so a truncated diff of it is not a problem (AUDIT-18).
+        truncated_vars = [
+            v for v in _check_for_truncation(current_diff)
+            if v not in (tracking.writes or set())
+        ]
         if truncated_vars:
             formatted_diff = _format_diff_for_display(current_diff, truncated_vars)
             mutating_alpha = self._cell_id_to_alpha(cell_id)

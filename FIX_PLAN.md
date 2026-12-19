@@ -108,6 +108,26 @@ These are small, local changes in `reproducibility_enforcer.py` / `notebook_stat
 | 2.6 | AUDIT-11, AUDIT-15 | Restore only the keys the checkpoint holds: leave uncopyable bindings (generators, handles) alone, and don't rebind variables that did not change. Preserve numpy view aliasing by copying `.base` once in the memo and re-slicing. | M |
 | 2.7 | AUDIT-19, T11, FC-9 | Move `DataFrameProvenance` out of `df.attrs` into a `weakref.WeakKeyDictionary` side table keyed by the frame. Fix the docs that call it harmless. | M |
 
+**Status: done** (branch `audit-fixes`). Notes on what landed:
+- 2.1/2.2: `_convert_object_dtypes` is off; the optional conversion (when re-enabled) touches only the copy. This
+  exposed a rollback bug: `infer_dtype` calls `[1, 'a', [1, 2]]` "mixed-integer", which was on the
+  immutable fast path, so the copy shared the list. "mixed-integer" now takes the element-wise check
+  (the Series diff keeps it on its own fast path, `_DIFF_FAST_KINDS`).
+- 2.3 is a new `Diff(exact=True)` mode used by `MemoryCheckpoint.diff` (the generic `strict` flag is unchanged).
+  Index name/dtype maps to `Rows(d)` (`_structural_index`); `columns.name` and `attrs` map to `Cols(d)` via a new
+  `FrameMetadataChanged` change. This also fixes T10 (`test_dataframe_metadata_mutation_detected`).
+- 2.4: `_callable_referents` (bound methods, builtin bound methods, partials). Builtin bound methods were copied
+  as atomic (the copy stayed bound to the live object); `_deepcopy_builtin` rebinds them to the copied owner.
+- 2.6: `restore` keeps a binding that could not be copied at save time while it still holds the same object
+  (`MemoryCheckpoint._uncopied_ids`). Numpy views of an array already copied in the same pass are re-created as
+  views of the copy (`_rebase_view`). Not done: "don't rebind unchanged variables" (object identity still changes
+  on rollback); a view whose base is not itself a namespace value is still copied independently.
+- 2.7: the side table is `id(df)` → (weakref, store), since DataFrames are unhashable. Nothing on the conflict
+  path read provenance, so copies now simply start without it.
+- Existing tests updated on purpose: three object-conversion tests, two provenance copy tests (copies no longer
+  carry provenance), the bound-method alias-walk test, and the immutable-kinds test.
+- Overhead benchmark not rerun here (needs FlowBookEval's cluster harness); see Phase 7.
+
 **Exit criteria.** `test_paper_audit_checkpoint.py` passes, and the checkpoint/diff test suites stay green.
 Check that checkpoint overhead does not regress, using the overhead benchmark (`exp/overhead-ab` in FlowBookEval
 or `flowbook_compare_overhead` on a few notebooks).
