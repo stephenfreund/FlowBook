@@ -1,20 +1,20 @@
-"""Tests for FlowbookKernelClient and KernelConnectionManager."""
+"""Tests for ServerKernelClient and KernelConnectionManager."""
 
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import pytest
 from jupyter_client.session import Session
 
-from flowbook.server.kernel_manager import FlowbookKernelClient, KernelConnectionManager
+from flowbook.server.kernel_manager import ServerKernelClient, KernelConnectionManager
 
 
 # ---------------------------------------------------------------------------
-# FlowbookKernelClient
+# ServerKernelClient
 # ---------------------------------------------------------------------------
 
 
 class TestFlowbookKernelClient:
-    """Test FlowbookKernelClient.execute() message construction.
+    """Test ServerKernelClient.execute() message construction.
 
     The execute() method builds a message and sends it on shell_channel.
     Because BlockingKernelClient uses traitlets/ZMQ properties that are
@@ -24,11 +24,11 @@ class TestFlowbookKernelClient:
 
     def test_stores_kernel_id(self):
         with patch("flowbook.server.kernel_manager.BlockingKernelClient.__init__", return_value=None):
-            client = FlowbookKernelClient(kernel_id="test-id")
+            client = ServerKernelClient(kernel_id="test-id")
         assert client.kernel_id == "test-id"
 
     def _call_execute(self, code="x = 1", **kwargs):
-        """Call FlowbookKernelClient.execute logic with fully mocked internals."""
+        """Call ServerKernelClient.execute logic with fully mocked internals."""
         mock_session = MagicMock()
         mock_msg = {"header": {"msg_id": "msg-123"}}
         mock_session.msg.return_value = mock_msg
@@ -41,7 +41,7 @@ class TestFlowbookKernelClient:
         self_obj.allow_stdin = False
 
         # Call the unbound method
-        result = FlowbookKernelClient.execute(self_obj, code, **kwargs)
+        result = ServerKernelClient.execute(self_obj, code, **kwargs)
         return result, mock_session, mock_shell, mock_msg
 
     def test_execute_injects_cell_id(self):
@@ -89,14 +89,14 @@ class TestKernelConnectionManager:
     def test_caching_returns_same_client(self):
         """Once a client is created, subsequent calls return the cached instance."""
         mgr, _ = self._make_manager()
-        mock_client = MagicMock(spec=FlowbookKernelClient)
+        mock_client = MagicMock(spec=ServerKernelClient)
         mgr._kernel_clients["k1"] = mock_client
 
         assert mgr.get_kernel_client("k1") is mock_client
 
     def test_cleanup_client_stops_channels(self):
         mgr, _ = self._make_manager()
-        mock_client = MagicMock(spec=FlowbookKernelClient)
+        mock_client = MagicMock(spec=ServerKernelClient)
         mgr._kernel_clients["k1"] = mock_client
 
         mgr.cleanup_client("k1")
@@ -109,8 +109,8 @@ class TestKernelConnectionManager:
 
     def test_different_ids_are_independent(self):
         mgr, _ = self._make_manager()
-        c1 = MagicMock(spec=FlowbookKernelClient)
-        c2 = MagicMock(spec=FlowbookKernelClient)
+        c1 = MagicMock(spec=ServerKernelClient)
+        c2 = MagicMock(spec=ServerKernelClient)
         mgr._kernel_clients["k1"] = c1
         mgr._kernel_clients["k2"] = c2
         assert mgr.get_kernel_client("k1") is not mgr.get_kernel_client("k2")
@@ -127,7 +127,7 @@ class TestKernelConnectionManagerLifecycle:
         """A client that never becomes ready must not leak started channels."""
         mgr, mock_app = self._make_manager()
         with patch(
-            "flowbook.server.kernel_manager.FlowbookKernelClient"
+            "flowbook.server.kernel_manager.ServerKernelClient"
         ) as mock_cls:
             client = mock_cls.return_value
             client.wait_for_ready.side_effect = RuntimeError("kernel dead")
@@ -141,12 +141,12 @@ class TestKernelConnectionManagerLifecycle:
 
     def test_cached_client_with_dead_channels_is_rebuilt(self):
         mgr, mock_app = self._make_manager()
-        stale = MagicMock(spec=FlowbookKernelClient)
+        stale = MagicMock(spec=ServerKernelClient)
         stale.channels_running = False
         mgr._kernel_clients["k1"] = stale
 
         with patch(
-            "flowbook.server.kernel_manager.FlowbookKernelClient"
+            "flowbook.server.kernel_manager.ServerKernelClient"
         ) as mock_cls:
             fresh = mock_cls.return_value
             result = mgr.get_kernel_client("k1")
@@ -157,7 +157,7 @@ class TestKernelConnectionManagerLifecycle:
 
     def test_cached_client_for_dead_kernel_is_cleaned_up(self):
         mgr, mock_app = self._make_manager()
-        stale = MagicMock(spec=FlowbookKernelClient)
+        stale = MagicMock(spec=ServerKernelClient)
         mgr._kernel_clients["k1"] = stale
         mock_app.kernel_manager.get_kernel.side_effect = KeyError("k1")
 

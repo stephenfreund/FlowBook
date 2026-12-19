@@ -184,7 +184,11 @@ export class ReproducibilityCellHighlighter {
 
     const codeModel = cell.model as ICodeCellModel;
     const source = codeModel.sharedModel.getSource();
-    const isEmpty = !source || source.trim() === '';
+    // An emptied cell the kernel still has a run of (its old writes count
+    // until it is run again) is shown like any stale cell (AUDIT-F5); only
+    // an empty cell the kernel never ran is left unmarked.
+    const isEmpty =
+      (!source || source.trim() === '') && !(isStale && hasFlowbookMetadata);
 
     // Remove existing highlight classes
     cell.node.classList.remove('flowbook-cell-stale');

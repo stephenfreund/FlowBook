@@ -11,7 +11,7 @@ import pytest
 from jupyter_client import KernelManager
 
 from flowbook import make_kernels
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 
 
 @pytest.fixture
@@ -22,7 +22,7 @@ def flowbook_kernel():
     kernel_manager = KernelManager(kernel_name="flowbook_kernel")
     kernel_manager.start_kernel()
 
-    kernel_client = FlowbookKernelClient(kernel_id=kernel_manager.kernel_id)
+    kernel_client = ServerKernelClient(kernel_id=kernel_manager.kernel_id)
     kernel_client.load_connection_info(kernel_manager.get_connection_info())
     kernel_client.start_channels()
 

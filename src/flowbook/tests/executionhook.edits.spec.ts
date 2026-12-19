@@ -104,13 +104,15 @@ describe('cell_edited debouncing', () => {
     s.hook.dispose();
   });
 
-  it('edits to a never-executed cell send nothing', () => {
+  it('edits to a cell this page never saw run are still sent (AUDIT-F3)', () => {
+    // The kernel ignores cells it has no record of; a cell run before a page
+    // reload, or by another client, must still have its edits reported.
     const s = setup();
 
     s.cell.model.sharedModel.setSource('x = 2');
     jest.advanceTimersByTime(5000);
 
-    expect(editsSent(s.comm)).toHaveLength(0);
+    expect(editsSent(s.comm)).toHaveLength(1);
     s.hook.dispose();
   });
 });

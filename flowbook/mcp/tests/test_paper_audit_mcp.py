@@ -1,7 +1,8 @@
 """
 Paper-conformance audit: MCP session staleness bookkeeping (shared kernel).
 
-Strict xfails encoding the correct behavior; see AUDIT_REPORT.md (AUDIT-23).
+Regression tests for AUDIT-23 (fixed: MCP adopts the kernel's absolute stale
+set from every metadata message); see AUDIT_REPORT.md.
 """
 import os
 import time
@@ -38,9 +39,8 @@ def _jl_send(jl, msg):
             return
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-23: MCP removes the cell named in metadata from its stale set, dropping the cell JupyterLab just edited")
 def test_mcp_drops_cell_edited_by_jupyterlab(tmp_path):
-    """NotebookSession._process_iopub_msg computes (stale | new) - {cell_id};
+    """Was: NotebookSession._process_iopub_msg computed (stale | new) - {cell_id};
     the kernel's cell_edited metadata has cell_id == the edited cell, so MCP
     removes exactly the cell that just became stale."""
     s, jl = _mcp_session(str(tmp_path))
@@ -55,9 +55,8 @@ def test_mcp_drops_cell_edited_by_jupyterlab(tmp_path):
         s.close()
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-23: MCP ignores metadata with cell_id \"\" (structure updates)")
 def test_mcp_ignores_structure_metadata(tmp_path):
-    """Structure-update metadata has cell_id == '' and is ignored by
+    """Was: structure-update metadata (cell_id == "") was ignored by
     _process_iopub_msg, so staleness caused by a JupyterLab delete/move never
     reaches MCP (get_status says Stale: 0; kernel says [B])."""
     s, jl = _mcp_session(str(tmp_path))

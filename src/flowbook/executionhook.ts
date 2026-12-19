@@ -44,21 +44,36 @@ export class ReproducibilityExecutionHookManager {
   private _highlighter: ReproducibilityCellHighlighter;
   private _executionSignals: IExecutionSignals;
   private _fixSuggester: FixSuggester | null = null;
+  // Pending (debounced) cell_edited notifications, keyed by the cell's
+  // shared model: each remembers the notebook it belongs to, so the
+  // notification goes to that notebook's kernel even after a tab switch
+  // (AUDIT-F2).
   private _editTimers: Map<
-    string,
-    { timer: ReturnType<typeof setTimeout>; model: ICodeCellModel }
-  > = new Map();
-  private _executedCells: Set<string> = new Set();
-  private _attachedKernel: Kernel.IKernelConnection | null = null;
-  private _comm: Kernel.IComm | null = null;
-  private _isDisposed = false;
-
-  // Per-cell sharedModel.changed handlers, kept so dispose() can disconnect
-  // them (and so attachment stays idempotent per cell id).
-  private _cellEditHandlers: Map<
-    string,
+    ICodeCellModel['sharedModel'],
     {
-      sharedModel: ICodeCellModel['sharedModel'];
+      timer: ReturnType<typeof setTimeout>;
+      model: ICodeCellModel;
+      panel: NotebookPanel;
+    }
+  > = new Map();
+  private _isDisposed = false;
+  // Notebooks whose comm has been opened at least once: a later open is a
+  // reconnect (kernel restart or change) and triggers a resync.
+  private _everConnected: WeakSet<NotebookPanel> = new WeakSet();
+
+  // One comm per notebook (AUDIT-F2): commands about a notebook go to the
+  // kernel of that notebook, whichever tab is focused.
+  private _comms: Map<
+    NotebookPanel,
+    { kernel: Kernel.IKernelConnection; comm: Kernel.IComm }
+  > = new Map();
+
+  // Per-cell sharedModel.changed handlers, keyed by the shared model (not
+  // the cell id): JupyterLab moves a cell by deleting it and inserting a NEW
+  // model with the same id, which needs its own listener (AUDIT-F1).
+  private _cellEditHandlers: Map<
+    ICodeCellModel['sharedModel'],
+    {
       handler: (sender: unknown, change: CellChange) => void;
     }
   > = new Map();
@@ -83,11 +98,13 @@ export class ReproducibilityExecutionHookManager {
   // _onCellExecuted picks these up and stores them on the cell.
   private _pendingViolations: IPredicateViolation[] = [];
 
-  // Commands issued while no comm channel exists (e.g. between a kernel
-  // 'restarting' status and the idle reconnect). Flushed in order as soon
-  // as the comm is (re)opened. Bounded: on overflow the oldest entry is
-  // dropped so a dead kernel can't grow the queue without limit.
-  private _pendingCommands: FlowbookClientMessage[] = [];
+  // Commands issued while a notebook has no comm channel (e.g. between a
+  // kernel 'restarting' status and the idle reconnect), per notebook.
+  // Flushed in order as soon as that notebook's comm is (re)opened.
+  // Bounded: on overflow the oldest entry is dropped so a dead kernel can't
+  // grow the queue without limit.
+  private _pendingCommands: Map<NotebookPanel, FlowbookClientMessage[]> =
+    new Map();
   private _pendingOverflowWarned = false;
   private static readonly _MAX_PENDING_COMMANDS = 100;
 
@@ -143,7 +160,7 @@ export class ReproducibilityExecutionHookManager {
     this._cellsChangedHandlers.clear();
 
     // Disconnect per-cell edit listeners
-    for (const { sharedModel, handler } of this._cellEditHandlers.values()) {
+    for (const [sharedModel, { handler }] of this._cellEditHandlers) {
       try {
         sharedModel.changed.disconnect(handler);
       } catch {
@@ -155,18 +172,22 @@ export class ReproducibilityExecutionHookManager {
     // Flush (not drop) buffered commands and pending edit notifications if
     // a comm still exists: an edit made just before deactivation must still
     // reach the kernel, or it will keep treating the old source as CLEAN.
-    this._flushPendingCommands();
-    for (const [cellId, pending] of this._editTimers) {
+    for (const panel of this._comms.keys()) {
+      this._flushPendingCommands(panel);
+    }
+    for (const pending of this._editTimers.values()) {
       clearTimeout(pending.timer);
-      if (this._comm) {
-        this._sendCellEdited(cellId, pending.model);
+      if (this._comms.has(pending.panel)) {
+        this._sendCellEdited(pending.panel, pending.model);
       }
     }
     this._editTimers.clear();
 
-    // Close comm channel
-    this._closeComm();
-    this._attachedKernel = null;
+    // Close comm channels
+    for (const panel of [...this._comms.keys()]) {
+      this._closeComm(panel);
+    }
+    this._pendingCommands.clear();
   }
 
   /**
@@ -176,16 +197,25 @@ export class ReproducibilityExecutionHookManager {
    * When no comm exists (e.g. during a kernel restart window) the message
    * is buffered and flushed in order once the comm is re-opened.
    */
-  sendCommand(msg: FlowbookClientMessage): void {
-    if (this._comm) {
-      this._comm.send(msg as any);
+  sendCommand(msg: FlowbookClientMessage, panel?: NotebookPanel): void {
+    const target = panel ?? this._tracker.currentWidget;
+    if (!target) {
       return;
     }
+    const entry = this._comms.get(target);
+    if (entry) {
+      entry.comm.send(msg as any);
+      return;
+    }
+    let queue = this._pendingCommands.get(target);
+    if (!queue) {
+      queue = [];
+      this._pendingCommands.set(target, queue);
+    }
     if (
-      this._pendingCommands.length >=
-      ReproducibilityExecutionHookManager._MAX_PENDING_COMMANDS
+      queue.length >= ReproducibilityExecutionHookManager._MAX_PENDING_COMMANDS
     ) {
-      this._pendingCommands.shift();
+      queue.shift();
       if (!this._pendingOverflowWarned) {
         this._pendingOverflowWarned = true;
         console.warn(
@@ -193,24 +223,23 @@ export class ReproducibilityExecutionHookManager {
         );
       }
     }
-    this._pendingCommands.push(msg);
+    queue.push(msg);
   }
 
   /**
-   * Flush any commands buffered while the comm was down. Called right
-   * after the comm is (re)opened.
+   * Flush any commands buffered for a notebook while its comm was down.
+   * Called right after the comm is (re)opened.
    */
-  private _flushPendingCommands(): void {
-    if (!this._comm || this._pendingCommands.length === 0) {
-      this._pendingCommands = [];
-      this._pendingOverflowWarned = false;
+  private _flushPendingCommands(panel: NotebookPanel): void {
+    const entry = this._comms.get(panel);
+    const queued = this._pendingCommands.get(panel) ?? [];
+    this._pendingCommands.delete(panel);
+    this._pendingOverflowWarned = false;
+    if (!entry) {
       return;
     }
-    const queued = this._pendingCommands;
-    this._pendingCommands = [];
-    this._pendingOverflowWarned = false;
     for (const msg of queued) {
-      this._comm.send(msg as any);
+      entry.comm.send(msg as any);
     }
   }
 
@@ -257,7 +286,7 @@ export class ReproducibilityExecutionHookManager {
 
     // Attach listeners to all existing code cells
     for (let i = 0; i < notebook.widgets.length; i++) {
-      this._attachCellEditListener(notebook.widgets[i]);
+      this._attachCellEditListener(panel, notebook.widgets[i]);
     }
 
     // Watch for cell changes (insert/delete) to update kernel and attach
@@ -270,9 +299,10 @@ export class ReproducibilityExecutionHookManager {
       if (this._isDisposed || panel.isDisposed) {
         return;
       }
-      // Attach edit listeners to any new cells
+      // Attach edit listeners to any new cells (including a moved cell,
+      // which arrives as a new model with a known id)
       for (let i = 0; i < notebook.widgets.length; i++) {
-        this._attachCellEditListener(notebook.widgets[i]);
+        this._attachCellEditListener(panel, notebook.widgets[i]);
       }
 
       // If cells were added or removed, notify the kernel about the new cell order
@@ -298,67 +328,71 @@ export class ReproducibilityExecutionHookManager {
     const cellOrder = getCodeCellOrder(panel);
 
     if (cellOrder.length > 0) {
-      this.sendCommand({ type: 'notebook_structure', cell_order: cellOrder });
+      this.sendCommand(
+        { type: 'notebook_structure', cell_order: cellOrder },
+        panel
+      );
     }
   }
 
   /**
-   * Attach a content-change listener to a single cell (idempotent).
+   * Attach a content-change listener to a single cell (idempotent per
+   * shared model).
    */
-  private _attachCellEditListener(cell: Cell): void {
+  private _attachCellEditListener(panel: NotebookPanel, cell: Cell): void {
     if (cell.model.type !== 'code') {
       return;
     }
-    const cellId = cell.model.id;
-    if (this._cellEditHandlers.has(cellId)) {
+    const model = cell.model as ICodeCellModel;
+    const sharedModel = model.sharedModel;
+    if (this._cellEditHandlers.has(sharedModel)) {
       return;
     }
 
-    const model = cell.model as ICodeCellModel;
     const handler = (_sender: unknown, change: CellChange) => {
       if (this._isDisposed) {
         return;
       }
       // Only react to source text edits, not output/metadata/executionCount changes
       if (change.sourceChange) {
-        this._onCellContentChanged(cellId, model);
+        this._onCellContentChanged(panel, model);
       }
     };
-    model.sharedModel.changed.connect(handler);
-    this._cellEditHandlers.set(cellId, {
-      sharedModel: model.sharedModel,
-      handler
-    });
+    sharedModel.changed.connect(handler);
+    this._cellEditHandlers.set(sharedModel, { handler });
   }
 
   /**
    * [EDIT transition (§2.3)] Handle cell content change with debouncing.
    */
-  private _onCellContentChanged(cellId: string, model: ICodeCellModel): void {
+  private _onCellContentChanged(
+    panel: NotebookPanel,
+    model: ICodeCellModel
+  ): void {
     // Cancel any in-flight AI fix suggestion — the violation it was
     // diagnosing is about to be invalidated by this edit.
     if (this._fixSuggester) {
-      this._fixSuggester.cancel(cellId);
+      this._fixSuggester.cancel(model.id);
     }
 
-    // Only notify kernel about cells that have been previously executed
-    if (!this._executedCells.has(cellId)) {
-      return;
-    }
+    // Every edit is reported: the kernel ignores cells it has no record of.
+    // (Reporting only cells this page saw run missed edits after a page
+    // reload or to cells run by another client: AUDIT-F3.)
 
     // Debounce: cancel previous timer for this cell
-    const existing = this._editTimers.get(cellId);
+    const key = model.sharedModel;
+    const existing = this._editTimers.get(key);
     if (existing) {
       clearTimeout(existing.timer);
     }
 
     // Set new timer (1s debounce)
     const timer = setTimeout(() => {
-      this._sendCellEdited(cellId, model);
-      this._editTimers.delete(cellId);
+      this._editTimers.delete(key);
+      this._sendCellEdited(panel, model);
     }, 1000);
 
-    this._editTimers.set(cellId, { timer, model });
+    this._editTimers.set(key, { timer, model, panel });
   }
 
   /**
@@ -366,9 +400,12 @@ export class ReproducibilityExecutionHookManager {
    * Includes the cell's current source so the kernel can tell a meaningful
    * edit (AST changed) from a cosmetic one (whitespace/comments).
    */
-  private _sendCellEdited(cellId: string, model: ICodeCellModel): void {
+  private _sendCellEdited(panel: NotebookPanel, model: ICodeCellModel): void {
+    if (panel.isDisposed) {
+      return;
+    }
     const source = model.sharedModel.getSource();
-    this.sendCommand({ type: 'cell_edited', cell_id: cellId, source });
+    this.sendCommand({ type: 'cell_edited', cell_id: model.id, source }, panel);
   }
 
   /**
@@ -393,17 +430,12 @@ export class ReproducibilityExecutionHookManager {
       return;
     }
 
-    // Re-open comm when the kernel object changes (e.g., switching kernels).
-    // Only react for the panel the user is looking at — a background panel's
-    // kernel change must not steal the comm.
+    // Re-open the notebook's comm when its kernel object changes (e.g.,
+    // switching kernels), whether or not the notebook is focused.
     const onKernelChanged = () => {
       if (this._isDisposed || panel.isDisposed) {
         return;
       }
-      if (this._tracker.currentWidget !== panel) {
-        return;
-      }
-      this._attachedKernel = null; // force reconnect
       this._connectComm(panel);
     };
     panel.sessionContext.kernelChanged.connect(onKernelChanged);
@@ -414,16 +446,11 @@ export class ReproducibilityExecutionHookManager {
       if (this._isDisposed || panel.isDisposed) {
         return;
       }
-      if (status === 'restarting') {
+      if (status === 'restarting' || status === 'autorestarting') {
         // The comm died with the kernel process; drop it so _connectComm
         // will re-open on next idle.
-        this._attachedKernel = null;
-        this._closeComm();
-      } else if (
-        status === 'idle' &&
-        this._comm === null &&
-        this._tracker.currentWidget === panel
-      ) {
+        this._closeComm(panel);
+      } else if (status === 'idle' && !this._comms.has(panel)) {
         this._connectComm(panel);
       }
     };
@@ -433,6 +460,8 @@ export class ReproducibilityExecutionHookManager {
     panel.disposed.connect(() => {
       this._sessionHandlers.delete(panel);
       this._cellsChangedHandlers.delete(panel);
+      this._closeComm(panel);
+      this._pendingCommands.delete(panel);
     });
   }
 
@@ -441,16 +470,19 @@ export class ReproducibilityExecutionHookManager {
       return;
     }
     const kernel = panel.sessionContext.session?.kernel;
-    if (!kernel || kernel === this._attachedKernel) {
+    if (!kernel) {
+      return;
+    }
+    const existing = this._comms.get(panel);
+    if (existing && existing.kernel === kernel) {
       return;
     }
 
     // Close any comm to a previous kernel before opening a new one.
     // An abandoned comm's onMsg handler stays live and would keep applying
     // that kernel's updates.
-    this._closeComm();
-
-    this._attachedKernel = kernel;
+    const reconnect = existing !== undefined || this._everConnected.has(panel);
+    this._closeComm(panel);
 
     // Open a comm to the kernel's "flowbook" target. Bind the handler to
     // THIS panel — messages must be applied to the notebook that owns the
@@ -460,31 +492,43 @@ export class ReproducibilityExecutionHookManager {
     comm.onClose = () => {
       // Kernel-side teardown: clear our reference so sendCommand doesn't
       // silently write into a dead channel and reconnect can happen.
-      if (this._comm === comm) {
-        this._comm = null;
-        this._attachedKernel = null;
+      if (this._comms.get(panel)?.comm === comm) {
+        this._comms.delete(panel);
       }
     };
-    this._comm = comm;
+    this._comms.set(panel, { kernel, comm });
     comm.open();
 
     // Deliver, in order, any commands issued while the comm was down
     // (e.g. during a kernel restart window).
-    this._flushPendingCommands();
+    this._flushPendingCommands(panel);
+
+    // After a kernel restart or kernel change the kernel's state is new:
+    // send the cell order and ask for the full stale set, or the notebook
+    // would show as clean while the kernel has run nothing (AUDIT-F4). The
+    // first connection's sync comes from plugin.ts (_syncInitialState).
+    if (reconnect) {
+      const cellOrder = getCodeCellOrder(panel);
+      if (cellOrder.length > 0) {
+        comm.send({ type: 'notebook_structure', cell_order: cellOrder } as any);
+      }
+      comm.send({ type: 'sync' } as any);
+    }
+    this._everConnected.add(panel);
   }
 
   /**
-   * Close the current comm (if any), tolerating dead kernels.
+   * Close a notebook's comm (if any), tolerating dead kernels.
    */
-  private _closeComm(): void {
-    const comm = this._comm;
-    if (!comm) {
+  private _closeComm(panel: NotebookPanel): void {
+    const entry = this._comms.get(panel);
+    if (!entry) {
       return;
     }
-    this._comm = null;
+    this._comms.delete(panel);
     try {
-      if (!comm.isDisposed) {
-        comm.close();
+      if (!entry.comm.isDisposed) {
+        entry.comm.close();
       }
     } catch {
       // Kernel may already be gone
@@ -521,12 +565,6 @@ export class ReproducibilityExecutionHookManager {
 
         // Store metadata on the relevant cell
         if (reproMeta.cell_id) {
-          // Mark the cell as executed even when the run was driven
-          // externally (e.g. MCP on the shared kernel): NotebookActions
-          // signals don't fire for those, and without this, later user
-          // edits to the cell would never be reported via cell_edited.
-          this._executedCells.add(reproMeta.cell_id);
-
           // This metadata is canonical; drop any buffered violations for
           // the cell (for external runs _onCellExecuted never fires to
           // clear them, and the buffer would grow without bound).
@@ -610,9 +648,9 @@ export class ReproducibilityExecutionHookManager {
   ): void {
     const { notebook, cell } = args;
 
-    // Get the notebook panel
-    const panel = this._tracker.currentWidget;
-    if (!panel || panel.content !== notebook) {
+    // The notebook the cell belongs to (not necessarily the focused one)
+    const panel = this._panelFor(notebook);
+    if (!panel) {
       return;
     }
 
@@ -623,20 +661,70 @@ export class ReproducibilityExecutionHookManager {
     // stopped on an earlier error), the kernel must still know the source
     // changed. Dropping the notification here left the kernel treating the
     // old source as CLEAN in those cases.
-    const cellId = cell.model.id;
-    const pending = this._editTimers.get(cellId);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this._editTimers.delete(cellId);
-      this._sendCellEdited(cellId, pending.model);
+    if (cell.model.type === 'code') {
+      const key = (cell.model as ICodeCellModel).sharedModel;
+      const pending = this._editTimers.get(key);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this._editTimers.delete(key);
+        this._sendCellEdited(panel, pending.model);
+      }
     }
 
     const cellOrder = getCodeCellOrder(panel);
 
     // Send notebook_structure via comm
     if (cellOrder.length > 0) {
-      this.sendCommand({ type: 'notebook_structure', cell_order: cellOrder });
+      this.sendCommand(
+        { type: 'notebook_structure', cell_order: cellOrder },
+        panel
+      );
     }
+
+    // JupyterLab does not send an empty cell to the kernel. If the kernel
+    // has a record of the cell (it ran before and was then emptied), run it
+    // explicitly so the kernel applies [Inst-Run] with R = W = ∅ and stops
+    // treating the cell's old writes as current (AUDIT-F5).
+    if (cell.model.type === 'code') {
+      const source = (cell.model as ICodeCellModel).sharedModel.getSource();
+      if (source.trim() === '' && this._kernelKnowsCell(panel, cell)) {
+        const kernel = panel.sessionContext.session?.kernel;
+        kernel?.requestExecute(
+          { code: '', silent: false, store_history: false },
+          true,
+          { cellId: cell.model.id }
+        );
+      }
+    }
+  }
+
+  /** The tracked notebook panel whose content is ``notebook``. */
+  private _panelFor(notebook: Notebook): NotebookPanel | null {
+    const current = this._tracker.currentWidget;
+    if (current && current.content === notebook) {
+      return current;
+    }
+    let found: NotebookPanel | null = null;
+    this._tracker.forEach(p => {
+      if (p.content === notebook) {
+        found = p;
+      }
+    });
+    return found;
+  }
+
+  /** Has the kernel recorded a run of this cell (metadata, or stale for a
+   * reason other than never having run)? */
+  private _kernelKnowsCell(panel: NotebookPanel, cell: Cell): boolean {
+    if (cell.model.getMetadata('flowbook') !== undefined) {
+      return true;
+    }
+    const sm = this._highlighter.getStalenessManager(panel);
+    if (!sm.staleCells.has(cell.model.id)) {
+      return false;
+    }
+    const reasons = sm.getReasons(cell.model.id);
+    return reasons.some(r => r.type !== 'never_executed');
   }
 
   // _extractReproducibilityMetadata removed — metadata now arrives via comm
@@ -651,12 +739,9 @@ export class ReproducibilityExecutionHookManager {
       return;
     }
 
-    // [EDIT transition (§2.3)] Track executed cells for edit detection
-    this._executedCells.add(cell.model.id);
-
-    // Get the notebook panel
-    const panel = this._tracker.currentWidget;
-    if (!panel || panel.content !== notebook) {
+    // The notebook the cell belongs to (not necessarily the focused one)
+    const panel = this._panelFor(notebook);
+    if (!panel) {
       return;
     }
 

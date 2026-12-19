@@ -61,8 +61,8 @@ describe('real @jupyter/ydoc move semantics', () => {
 });
 
 describe('edit listener after a cell move (move = delete + insert of a NEW model)', () => {
-  // AUDIT-F1: fails today (see AUDIT_REPORT.md); it.failing flags the fix.
-  it.failing('still reports edits to a moved, previously executed cell', () => {
+  // AUDIT-F1 (fixed in Phase 5)
+  it('still reports edits to a moved, previously executed cell', () => {
     const s = setup();
     s.signals.executed.emit({ notebook: s.panel.content, cell: s.a });
     // Simulate JupyterLab moveCell: remove widget A, insert a fresh widget
@@ -79,8 +79,8 @@ describe('edit listener after a cell move (move = delete + insert of a NEW model
 });
 
 describe('kernel restart', () => {
-  // AUDIT-F4: fails today (see AUDIT_REPORT.md); it.failing flags the fix.
-  it.failing('re-syncs cell order/staleness after the comm reconnects', () => {
+  // AUDIT-F4 (fixed in Phase 5)
+  it('re-syncs cell order/staleness after the comm reconnects', () => {
     const s = setup();
     s.comm.sent.length = 0;
     s.panel.sessionContext.setStatus('restarting');
@@ -94,18 +94,15 @@ describe('kernel restart', () => {
     );
   });
 
-  // AUDIT-F4: fails today (see AUDIT_REPORT.md); it.failing flags the fix.
-  it.failing(
-    'StalenessManager does not report cells clean after restart',
-    () => {
-      const panel = new FakePanel('a.ipynb');
-      const sm = new StalenessManager(asPanel(panel));
-      sm.updateFromMetadata({ stale_cells: ['B'] } as any);
-      panel.sessionContext.setStatus('restarting');
-      // Correct: unknown / all stale. Today: empty set => everything "clean".
-      expect(sm.staleCells.size).toBeGreaterThan(0);
-    }
-  );
+  // AUDIT-F4 (fixed in Phase 5)
+  it('StalenessManager does not report cells clean after restart', () => {
+    const panel = new FakePanel('a.ipynb');
+    const sm = new StalenessManager(asPanel(panel));
+    sm.updateFromMetadata({ stale_cells: ['B'] } as any);
+    panel.sessionContext.setStatus('restarting');
+    // Correct: unknown / all stale. Today: empty set => everything "clean".
+    expect(sm.staleCells.size).toBeGreaterThan(0);
+  });
 });
 
 describe('single comm shared by all notebooks', () => {
@@ -126,62 +123,72 @@ describe('single comm shared by all notebooks', () => {
     return { tracker, signals, hook, p1, a1, p2 };
   }
 
-  // AUDIT-F2: fails today (see AUDIT_REPORT.md); it.failing flags the fix.
-  it.failing(
-    'an edit made just before switching tabs reaches the edited notebook kernel',
-    () => {
-      const s = two();
-      s.signals.executed.emit({ notebook: s.p1.content, cell: s.a1 });
-      s.a1.model.sharedModel.setSource('x = 2');
-      s.tracker.setCurrent(s.p2); // user switches tabs within the 1 s debounce
-      jest.advanceTimersByTime(1500);
-      const k1 = s.p1.kernel as FakeKernel;
-      const k2 = s.p2.kernel as FakeKernel;
-      const k1Edits = k1.comms.flatMap(c => edits(c));
-      const k2Edits = k2.comms.flatMap(c => edits(c));
-      expect(k2Edits).toEqual([]); // must not go to the other notebook's kernel
-      expect(k1Edits.map(m => m.cell_id)).toEqual(['A1']);
-    }
-  );
+  // AUDIT-F2 (fixed in Phase 5)
+  it('an edit made just before switching tabs reaches the edited notebook kernel', () => {
+    const s = two();
+    s.signals.executed.emit({ notebook: s.p1.content, cell: s.a1 });
+    s.a1.model.sharedModel.setSource('x = 2');
+    s.tracker.setCurrent(s.p2); // user switches tabs within the 1 s debounce
+    jest.advanceTimersByTime(1500);
+    const k1 = s.p1.kernel as FakeKernel;
+    const k2 = s.p2.kernel as FakeKernel;
+    const k1Edits = k1.comms.flatMap(c => edits(c));
+    const k2Edits = k2.comms.flatMap(c => edits(c));
+    expect(k2Edits).toEqual([]); // must not go to the other notebook's kernel
+    expect(k1Edits.map(m => m.cell_id)).toEqual(['A1']);
+  });
 
-  // AUDIT-F2: fails today (see AUDIT_REPORT.md); it.failing flags the fix.
-  it.failing(
-    'a structural change in a background notebook is not sent to the foreground kernel',
-    () => {
-      const s = two();
-      s.tracker.setCurrent(s.p2);
-      // e.g. MCP inserts a cell into one.ipynb via Y.js while two.ipynb is focused
-      s.p1.addCell('B1', 'code', 'z = 3');
-      s.p1.content.model.cells.changed.emit({ type: 'add' });
-      const k2 = s.p2.kernel as FakeKernel;
-      const sentToK2 = k2.comms
-        .flatMap(c => c.sent as any[])
-        .filter(m => m.type === 'notebook_structure');
-      expect(sentToK2.map(m => m.cell_order)).not.toContainEqual(['A1', 'B1']);
-    }
-  );
+  // AUDIT-F2 (fixed in Phase 5)
+  it('a structural change in a background notebook is not sent to the foreground kernel', () => {
+    const s = two();
+    s.tracker.setCurrent(s.p2);
+    // e.g. MCP inserts a cell into one.ipynb via Y.js while two.ipynb is focused
+    s.p1.addCell('B1', 'code', 'z = 3');
+    s.p1.content.model.cells.changed.emit({ type: 'add' });
+    const k2 = s.p2.kernel as FakeKernel;
+    const sentToK2 = k2.comms
+      .flatMap(c => c.sent as any[])
+      .filter(m => m.type === 'notebook_structure');
+    expect(sentToK2.map(m => m.cell_order)).not.toContainEqual(['A1', 'B1']);
+  });
 });
 
 describe('page reload / reconnect to a running kernel', () => {
-  // AUDIT-F3: fails today (see AUDIT_REPORT.md); it.failing flags the fix.
-  it.failing(
-    'reports edits to cells the kernel already ran before the reload',
-    () => {
-      const s = setup(); // fresh hook = freshly reloaded page; kernel already ran A and B
-      // Initial sync reply from the kernel (cell_id "" — not per-cell):
-      s.comm.deliver({
-        type: 'metadata',
-        cell_id: '',
-        execution_seq: 2,
-        read_locs: [],
-        write_locs: [],
-        changed_locs: [],
-        stale_cells: [],
-        cell_order: ['A', 'B']
-      });
-      s.a.model.sharedModel.setSource('x = 2'); // user edits A, does not run it
-      jest.advanceTimersByTime(1500);
-      expect(edits(s.comm).map(m => m.cell_id)).toEqual(['A']);
-    }
-  );
+  // AUDIT-F3 (fixed in Phase 5)
+  it('reports edits to cells the kernel already ran before the reload', () => {
+    const s = setup(); // fresh hook = freshly reloaded page; kernel already ran A and B
+    // Initial sync reply from the kernel (cell_id "" — not per-cell):
+    s.comm.deliver({
+      type: 'metadata',
+      cell_id: '',
+      execution_seq: 2,
+      read_locs: [],
+      write_locs: [],
+      changed_locs: [],
+      stale_cells: [],
+      cell_order: ['A', 'B']
+    });
+    s.a.model.sharedModel.setSource('x = 2'); // user edits A, does not run it
+    jest.advanceTimersByTime(1500);
+    expect(edits(s.comm).map(m => m.cell_id)).toEqual(['A']);
+  });
+});
+
+describe('emptied cells', () => {
+  // AUDIT-F5 (fixed in Phase 5)
+  it('running an emptied cell the kernel ran before reaches the kernel', () => {
+    const s = setup();
+    s.a.model.setMetadata('flowbook', { cell_id: 'A' });
+    s.a.model.sharedModel.setSource('   ');
+    s.signals.executionScheduled.emit({ notebook: s.panel.content, cell: s.a });
+    const k = s.panel.kernel as FakeKernel;
+    expect(k.executes).toEqual([{ code: '', metadata: { cellId: 'A' } }]);
+  });
+
+  it('an empty cell the kernel never ran is not sent', () => {
+    const s = setup();
+    s.b.model.sharedModel.setSource('');
+    s.signals.executionScheduled.emit({ notebook: s.panel.content, cell: s.b });
+    expect((s.panel.kernel as FakeKernel).executes).toEqual([]);
+  });
 });

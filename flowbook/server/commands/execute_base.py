@@ -12,7 +12,7 @@ from flowbook.server.base import NotebookCommand, ProcessingResult
 from flowbook.util.flowbook_metadata import FlowbookMetadata, ProfileData, set_profile_flowbook_metadata
 from flowbook.util.metadata_extractor import extract_and_set_metadata
 from flowbook.server.kernel_helper import KernelHelper
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.util.output import log, timer
 
 
@@ -73,7 +73,7 @@ class ExecuteBaseCommand(NotebookCommand):
     async def process(
         self,
         notebook_content: Dict[str, Any],
-        kernel_client: Optional[FlowbookKernelClient] = None,
+        kernel_client: Optional[ServerKernelClient] = None,
         selected_cell_ids: Optional[list] = None,
         **kwargs,
     ) -> ProcessingResult:

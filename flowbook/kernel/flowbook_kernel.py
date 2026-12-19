@@ -5,7 +5,7 @@ FlowbookKernel - IPython kernel with Reproducibility enforcement.
 REPRODUCIBILITY - SPECIFICATION
 ================================================================================
 
-For a formal treatment with algorithms and proofs, see analysis.md in the
+For the formal treatment see FORMAL_DEVELOPMENT.md and the supplement in the
 project root. This docstring provides implementation-level documentation.
 
 Reproducibility ensures notebook reproducibility by enforcing dataflow rules that prevent
@@ -705,6 +705,11 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         marked stale, preserving the conservative legacy behavior.
         """
         if not cell_id:
+            return
+        if not self._enforcer._notebook_state.has_record(cell_id):
+            # A cell the kernel never ran: nothing to invalidate. Clients
+            # report every edit (the frontend cannot know which cells ran
+            # before a page reload or on another client: AUDIT-F3).
             return
 
         new_fp = self._source_fingerprint(source) if source is not None else None

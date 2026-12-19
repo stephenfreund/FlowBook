@@ -10,7 +10,7 @@ import time
 
 from pydantic import BaseModel, Field
 from flowbook.kernel.protocol import format_message_for_cli
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.util.output import print
 
 class ProcessingResult(BaseModel):
@@ -32,7 +32,7 @@ class NotebookCommand(ABC):
     async def process(
         self,
         notebook_content: Dict[str, Any],
-        kernel_client: Optional[FlowbookKernelClient] = None,
+        kernel_client: Optional[ServerKernelClient] = None,
         selected_cell_ids: Optional[List[str]] = None,
         **kwargs,
     ) -> ProcessingResult:
