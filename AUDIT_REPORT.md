@@ -24,7 +24,7 @@ cells clean but a different output is labeled **SOUNDNESS** below.
 | Data corruption of the user's live objects | AUDIT-16 |
 | Divergence from the paper's definitions (not unsound) | AUDIT-12, 24; T2 |
 | Documentation, tests, packaging, CI | D1–D9 |
-| `FORMAL_DEVELOPMENT.md` vs. supplement and code (§9) | FD-1–FD-10, FC-1–FC-11 |
+| Spec docs vs. supplement and code (§9) | FD-1–FD-10, FC-1–FC-11, CR-1–CR-8 |
 
 ## Suggested fix order
 
@@ -389,8 +389,7 @@ Minor: `_process_diagnostic_magic` (`flowbook_kernel.py:1794`) also matches `%di
   - `FORMAL_DEVELOPMENT.md`, `CONFLICT_RELATION.md`, `analysis.md` and `main.tex` are referenced about 55 times
     in `flowbook/` (32 in `reproducibility_enforcer.py` alone), and by `CLAUDE.md` and the `sync-spec` skill.
   - `FORMAL_DEVELOPMENT.md` and `CONFLICT_RELATION.md` live only on the `_archived` branch (last changed
-    2026-04-04). `FORMAL_DEVELOPMENT.md` is now copied into `paper-audit` and assessed in §10.
-    `CONFLICT_RELATION.md` is still only on `_archived`.
+    2026-04-04). Both are now copied unchanged into `paper-audit` and assessed in §9.
   - `analysis.md` and `main.tex` are on no branch. The supplement's PDF (`FlowBookSupplementalMaterialsProof.pdf`)
     is the closest thing to `main.tex`.
   - `CLAUDE.md` also lists `MCP_ARCHITECTURE.md` and `FRONTEND_TESTING.md`, which are missing too.
@@ -426,7 +425,7 @@ Minor: `_process_diagnostic_magic` (`flowbook_kernel.py:1794`) also matches `%di
   Lean toolchain download host is blocked in this sandbox. Several items above (AUDIT-1, 2, 3, 12) are places
   where the implementation does not follow the verified model.
 
-## 9. `FORMAL_DEVELOPMENT.md` vs. the paper, the supplement and the code
+## 9. `FORMAL_DEVELOPMENT.md` and `CONFLICT_RELATION.md` vs. the paper, the supplement and the code
 
 I copied `FORMAL_DEVELOPMENT.md` (1011 lines) unchanged from `_archived`. I compared it with the paper, with the
 supplement `FlowBookSupplementalMaterialsProof.pdf` (11 pp., in the repo root on `main`, `submission-v2`,
@@ -488,9 +487,33 @@ the memo transfer (§9.1–§9.2): `apply_memo` is called after checkpoint and r
 `_apply_restore_memo`). Structural `TrackingData` fields and their WriteLoc conversion (§12.2). [Inst-Delete]
 through `handle_delete` (forward plus backward, variable-level). `WRITE_OVERLAP` reasons (§11).
 
+### 9.4 `CONFLICT_RELATION.md`
+
+This is the companion document cited by `locations.py` (lines 15, 403 and 614) and `test_typed_predicates.py`. It
+explains the five location types and the `▷`/`▷▷` matrices.
+
+**Consistent with the code:**
+- The `▷` matrix matches the code exactly (the comment block in `locations.py` reproduces it), and so does the
+  `▷▷` matrix.
+- `DtypeChanged → {Col(d,c), Cols(d)}` matches `change_detector.py:526-529`.
+- The StableIdMap/LocRef description matches; `_expand_with_deep_aliases` exists.
+
+**Wrong or misleading:**
+
+| # | Doc says | Actual | Note |
+|---|---|---|---|
+| CR-1 | "Granularity rule": `Var(x)` is emitted **only** for variables with no column/structural detail; `df['price']` gives `Col(df,price)`, "not both". | `tracking_to_readlocset` always emits `Var(x)` (its docstring says "always emitted for every read variable"). The same document's *Key Observations* relies on `Var(x)` "always present" for rebinding detection. | The doc contradicts itself and the code. Delete the granularity rule: following it would break rebinding detection. |
+| CR-2 | "Structure-*using* methods (`repr()`, `__getitem__`, `mean()`) do **not** produce structural reads", presented as a deliberate guard against over-staleness. | Implemented as described. | This is the design decision behind **T2**: `print(df)` does not read `Cols(df)`, so adding a column below is accepted. That contradicts paper §4.2 and leaves the "clean" printing cell inconsistent. The doc should describe it as a known gap, not a feature. |
+| CR-3 | Write examples: `config['key'] = val` gives `Var(x)`; `df.rename(columns=...)` gives `Cols(d)`; `pd.concat(...)` gives `Rows(d)`. | Real kernel: `config['k'] = 2` on a dict from an earlier cell is **rejected** as UNRECOVERABLE_MUTATION (correct per paper §4.1). `df.rename(columns={'x':'y'}, inplace=True)` is **rejected** as UNRECOVERABLE_MUTATION with `W = {Rows(df)}`, not `Cols`. `pd.concat` returns a new object (`Var`). | The examples do not describe actual behavior. The `rename` case is also a false positive: renaming columns in place is rejected, and recorded as a row write. |
+| CR-4 | `LocRef.var_name` exists "for `Var ▷ Col` bridging" and "enabling `Var(x) ▷ Col(d,c)` bridging". | No such bridge exists; elsewhere the same document says "No cross-domain bridge rule is needed". `var_name` is used only for the string fallback in `_same_dataframe`. | Out-of-date wording from an earlier design. |
+| CR-5 | `tracking_to_writelocset()` is "in `kernel/change_detector.py`". | It is in `kernel/locations.py:762`. | Wrong path. |
+| CR-6 | Higher-level predicates are called `BackConflict`, `FwdContaminated`, `StaleFwd`. | These names appear nowhere in the code, the paper, the supplement or `FORMAL_DEVELOPMENT.md`. | That makes a third naming scheme for the same predicates (see FD-1). |
+| CR-7 | `Var(x)` vs `Col(d,c)` write-write overlap "is caught by the read overlap path because the read set always contains `Var("df")`". | That holds for ForwardStale against readers. It does **not** hold for the last-writer search in BackwardStale, which uses `▷▷` alone. | This is exactly the gap behind **AUDIT-3**. The doc's argument covers forward staleness only. |
+| CR-8 | "False Positives" section lists only `Cols`/`Rows` conflation. | — | It does not mention false *negatives*. The location model is only sound if column reads are recorded completely (FD-9, T1). The doc should state that obligation. |
+
 ### 9.3 Recommended actions
-1. Keep `FORMAL_DEVELOPMENT.md` on the main line (done on this branch). Also restore `CONFLICT_RELATION.md` from
-   `_archived`, or remove the 4 code comments that cite it.
+1. Keep `FORMAL_DEVELOPMENT.md` and `CONFLICT_RELATION.md` on the main line (both restored on this branch), and
+   fix the items in §9.4.
 2. Make the supplement the source of truth for §1–§6: adopt its predicate names, Def. 2.2, Progress, and a pointer
    to `lean-proofs/`. Keep §8–§12 as the "refinement" layer, and add the FD-9 coverage obligation that links them.
 3. Fix supplement Figs. 8/9 insert notation (FD-5) and the Delete proof prose (FD-6).
