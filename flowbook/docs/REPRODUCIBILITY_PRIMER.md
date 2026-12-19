@@ -59,7 +59,7 @@ kernel.
 **Example violation**: `train = pd.concat([train, extra])` — each re-run appends
 more rows to `train`.
 
-### 2. WriteBeforeRead
+### 2. WriteAboveRead
 
 > Every variable a cell reads must have been written by an earlier cell:
 > R*i ⊆ W*{1..i-1}.
@@ -77,7 +77,7 @@ with a cell that already used the module. Putting an import cell _below_ a
 cell that uses the module is a genuine ordering violation (see predicates 3
 and 4): a top-to-bottom rerun would hit `NameError`.
 
-### 3. NoReadBeforeWrite (forward contamination)
+### 3. NoReadAboveWrite (forward contamination)
 
 > A cell must not read a location that is written by a _later_ cell:
 > R*i ∩ W*{i+1..n} = ∅.
@@ -86,7 +86,7 @@ If cell @B reads `df` and cell @D later assigns `df = ...`, then running
 top-to-bottom @B sees the _old_ `df`, but the current session has @D's `df`.
 The recorded outputs of @B reflect a value that a rerun would not produce.
 
-### 4. NoWriteAfterRead (backward mutation)
+### 4. NoWriteBelowRead (backward mutation)
 
 > A cell must not write a location that was read by an _earlier_ cell:
 > W*i ∩ R*{1..i-1} = ∅.
@@ -95,8 +95,10 @@ If cell @D writes a location that @B already read, re-running @D would not
 change @B's recorded output — but the kernel state is now different from what
 @B's outputs claim.
 
-**Example violation**: cell @B does `df = df.fillna(0)` and cell @C does
-`df = df.assign(feature=...)`. @C writes `df`, which @B read.
+**Example violation**: cell @A loads `df`, cell @B does `print(df.shape)`, and
+cell @C does `df['feature'] = df['a'] * 2`. @C changes the column set of `df`,
+which @B read, so @B's printed shape no longer matches a top-to-bottom rerun.
+(Each cell on its own is fine: none reads and writes the same location.)
 
 ## UNRECOVERABLE_MUTATION
 
@@ -104,8 +106,8 @@ In-place mutation of an object that another cell already read or holds a
 reference to cannot be undone by FlowBook's value-restoration machinery, even
 when the four predicates pass syntactically. Examples:
 
-- `df.drop(columns=[...], inplace=True)` — mutates the DataFrame directly.
-- `df.fillna(0, inplace=True)`, `df.reset_index(inplace=True)`, etc.
+- `df.fillna(0, inplace=True)`, `df.replace(..., inplace=True)` — change
+  column values in place without recording which columns.
 - `model.fit(X, y)` — mutates the estimator object in place.
 - `lst.append(x)` on a shared list.
 

@@ -111,10 +111,10 @@ class TestNoReadAndWrite:
 
 
 # ============================================================================
-# NoReadBeforeWrite — Rᵢ ∩ W_{i+1..n} = ∅ (forward contamination)
+# NoReadAboveWrite — Rᵢ ∩ W_{i+1..n} = ∅ (forward contamination)
 # ============================================================================
 
-class TestNoReadBeforeWrite:
+class TestNoReadAboveWrite:
     """Cell i should not read locations written by later cells."""
 
     def test_no_contamination(self):
@@ -165,10 +165,10 @@ class TestNoReadBeforeWrite:
 
 
 # ============================================================================
-# NoWriteAfterRead — Wᵢ ∩ R_{1..i-1} = ∅ (backward mutation)
+# NoWriteBelowRead — Wᵢ ∩ R_{1..i-1} = ∅ (backward mutation)
 # ============================================================================
 
-class TestNoWriteAfterRead:
+class TestNoWriteBelowRead:
     """Cell i should not write locations that earlier cells read."""
 
     def test_no_backward_mutation(self):

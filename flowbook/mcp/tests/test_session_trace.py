@@ -42,7 +42,7 @@ def chain_notebook(tmp_path):
 
 @pytest.fixture
 def violating_notebook(tmp_path):
-    # C writes x after B read it: NoWriteAfterRead violation when C runs
+    # C writes x after B read it: NoWriteBelowRead violation when C runs
     return _write_notebook(tmp_path, ["x = 1", "print(x)", "x = 2"])
 
 

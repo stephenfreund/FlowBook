@@ -95,7 +95,7 @@ On cell execution:
    - Store execution record for this cell
    - Capture structural read values for future error messages
 
-See analysis.md for formal specification and pseudocode algorithms.
+See FORMAL_DEVELOPMENT.md and the supplement for the formal specification.
 
 
 ================================================================================
@@ -220,9 +220,9 @@ Stored state per cell (typed location sets, NOT plain string sets):
 
 Predicates (all via the ▷ conflict relation in kernel/locations.py):
     - NoReadAndWrite:    W_i ▷ R_i = ∅
-    - WriteBeforeRead:   R_i ⊆ W_{1..i-1}
-    - NoReadBeforeWrite: R_i ∩ W_{i+1..n} = ∅
-    - NoWriteAfterRead:  W_i ▷ R_j = ∅ for all clean j < i
+    - WriteAboveRead:   R_i ⊆ W_{1..i-1}
+    - NoReadAboveWrite: R_i ∩ W_{i+1..n} = ∅
+    - NoWriteBelowRead:  W_i ▷ R_j = ∅ for all clean j < i
 
 Forward Staleness (cells after i):
     for clean j > i:
@@ -326,7 +326,7 @@ OPT_ACCESSED_VARS_ONLY = _env_flag("FLOWBOOK_OPT_ACCESSED_VARS_ONLY", default=Tr
 # ============================================================================
 # FORMAL PREDICATE HELPERS
 # ============================================================================
-# These functions implement the formal predicates from main.tex and
+# These functions implement the formal predicates from the supplement and
 # FORMAL_DEVELOPMENT.md §3.2-3.3. They provide a direct mapping between
 # the formal specification and the implementation.
 #
@@ -887,9 +887,9 @@ class ReproducibilityEnforcer:
         2. R' = R[i := r], W' = W[i := w]  (update state)
         3. Check validity predicates (§3.2, lines 176-179):
            - NoReadAndWrite(R', W', i)    ≝ Rᵢ ∩ Wᵢ = ∅
-           - WriteBeforeRead(R', W', i)   ≝ Rᵢ ⊆ W_{1..i-1}
-           - NoReadBeforeWrite(R', W', i) ≝ Rᵢ ∩ W_{i+1..n} = ∅
-           - NoWriteAfterRead(R', W', i)  ≝ Wᵢ ∩ R_{1..i-1} = ∅
+           - WriteAboveRead(R', W', i)   ≝ Rᵢ ⊆ W_{1..i-1}
+           - NoReadAboveWrite(R', W', i) ≝ Rᵢ ∩ W_{i+1..n} = ∅
+           - NoWriteBelowRead(R', W', i)  ≝ Wᵢ ∩ R_{1..i-1} = ∅
         4. If all pass: T'ᵢ = CLEAN; else T'ᵢ = STALE with problem list
         5. For j ≠ i, compute staleness (§3.3, lines 187-188):
            - ForwardStale(R, W, W', i, j) ≝ j > i ∧ (Wᵢ ∪ W'ᵢ) ∩ (Rⱼ ∪ Wⱼ) ≠ ∅
@@ -1197,27 +1197,27 @@ class ReproducibilityEnforcer:
         else:
             log(f"[Inst-Run] {cell_id}: NoReadAndWrite=pass")
 
-        # WriteBeforeRead(R', W', i) ≝ Rᵢ ⊆ W_{1..i-1}
+        # WriteAboveRead(R', W', i) ≝ Rᵢ ⊆ W_{1..i-1}
         # Ref: FORMAL_DEVELOPMENT.md §3.2, line 177
         # (Reads user variable not written by earlier cell)
         write_before_read_error = self._check_write_before_read(cell_id, my_position, tracking, namespace)
         if write_before_read_error:
             errors.append(write_before_read_error)
-            log(f"[Inst-Run] {cell_id}: WriteBeforeRead=fail")
+            log(f"[Inst-Run] {cell_id}: WriteAboveRead=fail")
         else:
-            log(f"[Inst-Run] {cell_id}: WriteBeforeRead=pass")
+            log(f"[Inst-Run] {cell_id}: WriteAboveRead=pass")
 
-        # NoWriteAfterRead(R', W', i) ≝ Wᵢ ∩ R_{1..i-1} = ∅
+        # NoWriteBelowRead(R', W', i) ≝ Wᵢ ∩ R_{1..i-1} = ∅
         # Ref: FORMAL_DEVELOPMENT.md §3.2, line 179
         # (Backward mutation check - against every earlier executed cell)
         backward_error = None
-        with timer(key="check:NoWriteAfterRead", message=f"[Inst-Run] NoWriteAfterRead check for {cell_id}"):
+        with timer(key="check:NoWriteAfterRead", message=f"[Inst-Run] NoWriteBelowRead check for {cell_id}"):
             backward_error = self._check_backward_mutation_new(
                 cell_id, my_position, tracking, typed_changes, current_diff, column_changed, namespace
             )
         if backward_error:
             errors.append(backward_error)
-        log(f"[Inst-Run] {cell_id}: NoWriteAfterRead={'fail' if backward_error else 'pass'}")
+        log(f"[Inst-Run] {cell_id}: NoWriteBelowRead={'fail' if backward_error else 'pass'}")
 
         # RecoverableMutation: diff(pre_i, ns) ⊆ W_i ∪ ColW_i
         # In-place mutations without rebinding are unrecoverable errors.
@@ -1230,10 +1230,10 @@ class ReproducibilityEnforcer:
         else:
             log(f"[Inst-Run] {cell_id}: RecoverableMutation=pass")
 
-        # NoReadBeforeWrite(R', W', i) ≝ Rᵢ ∩ W_{i+1..n} = ∅
+        # NoReadAboveWrite(R', W', i) ≝ Rᵢ ∩ W_{i+1..n} = ∅
         # Ref: FORMAL_DEVELOPMENT.md §3.2, line 178
         # (Forward contamination check)
-        with timer(key="check:NoReadBeforeWrite", message=f"[Inst-Run] NoReadBeforeWrite check for {cell_id}"):
+        with timer(key="check:NoReadBeforeWrite", message=f"[Inst-Run] NoReadAboveWrite check for {cell_id}"):
             forward_error = self._check_forward_contamination(cell_id, my_position, tracking, namespace)
         if forward_error:
             errors.append(forward_error)
@@ -1244,7 +1244,7 @@ class ReproducibilityEnforcer:
             if stale_read_error:
                 errors.append(stale_read_error)
             log(f"[Inst-Run] {cell_id}: NoReadOfStale={'fail' if stale_read_error else 'pass'}")
-        log(f"[Inst-Run] {cell_id}: NoReadBeforeWrite={'fail' if forward_error else 'pass'}")
+        log(f"[Inst-Run] {cell_id}: NoReadAboveWrite={'fail' if forward_error else 'pass'}")
 
         # ================================================================
         # STEP 3: Update state R' = R[i := r], W' = W[i := w]
@@ -1288,7 +1288,7 @@ class ReproducibilityEnforcer:
         # Only add predicate violation reasons if NOT continuing (i.e., they will be rejected)
         if not continue_on_violation:
             if backward_error is not None:
-                # NoWriteAfterRead failed - cell reads values it then modifies, breaking reproducibility
+                # NoWriteBelowRead failed - cell reads values it then modifies, breaking reproducibility
                 for loc in backward_error.locations:
                     self._notebook_state.add_reason(
                         cell_id, Reason(ReasonType.NO_WRITE_AFTER_READ, loc=loc, cell_id=backward_error.causer_cell)
@@ -1309,7 +1309,7 @@ class ReproducibilityEnforcer:
                 )
 
         # Set cell status
-        # When continue_on_violation=True, only NoWriteAfterRead (backward_error) can be accepted.
+        # When continue_on_violation=True, only NoWriteBelowRead (backward_error) can be accepted.
         # Other errors (forward contamination, read-and-write, undefined vars) always cause staleness
         # because they affect THIS cell's reproducibility.
         has_any_errors = len(errors) > 0
@@ -1523,9 +1523,9 @@ class ReproducibilityEnforcer:
         namespace: Optional[dict] = None,
     ) -> Optional[ReproducibilityError]:
         """
-        Check NoReadBeforeWrite predicate.
+        Check NoReadAboveWrite predicate.
 
-        Formal ref: NoReadBeforeWrite(R, W, i) ≝ Rᵢ ∩ W_{i+1..n} = ∅
+        Formal ref: NoReadAboveWrite(R, W, i) ≝ Rᵢ ∩ W_{i+1..n} = ∅
         FORMAL_DEVELOPMENT.md §3.2, line 178
 
         Uses LocSet ▷ operator for column-aware conflict detection.
@@ -1667,9 +1667,9 @@ class ReproducibilityEnforcer:
         namespace: Optional[dict] = None,
     ) -> Optional[ReproducibilityError]:
         """
-        Check NoWriteAfterRead predicate.
+        Check NoWriteBelowRead predicate.
 
-        Formal ref: NoWriteAfterRead(R, W, i) ≝ Wᵢ ∩ R_{1..i-1} = ∅
+        Formal ref: NoWriteBelowRead(R, W, i) ≝ Wᵢ ∩ R_{1..i-1} = ∅
         FORMAL_DEVELOPMENT.md §3.2, line 179
 
         Checks every earlier executed cell, clean or stale: R_{1..i-1} in the
@@ -1756,7 +1756,7 @@ class ReproducibilityEnforcer:
         user_ns,
     ) -> Optional[ReproducibilityError]:
         """
-        Check WriteBeforeRead predicate: Rᵢ ⊆ W_{1..i-1}
+        Check WriteAboveRead predicate: Rᵢ ⊆ W_{1..i-1}
 
         All reads must come from writes by earlier cells. Exempt only:
         - builtins (print, len, range, ...) and IPython history names;
@@ -1767,9 +1767,9 @@ class ReproducibilityEnforcer:
         deleted or moved cell can leave a value no top-to-bottom run would
         produce (AUDIT-2). Module bindings created by import statements are
         ordinary locations (a use above the importing cell is caught here or by
-        NoReadBeforeWrite).
+        NoReadAboveWrite).
 
-        Formal ref: main.tex §3.2, FORMAL_DEVELOPMENT.md §3.2, line 177
+        Formal ref: supplement Def. 2.1, FORMAL_DEVELOPMENT.md §3.2, line 177
         """
         import builtins
         import types
@@ -1788,7 +1788,7 @@ class ReproducibilityEnforcer:
         # covered: a top-to-bottom run would raise NameError there (AUDIT-2).
         # Exempt: builtins, the ambient set, IPython history names.
         # A read written only by a cell BELOW is reported once, as
-        # NoReadBeforeWrite (paper Fig. 3.3), not also here.
+        # NoReadAboveWrite (paper Fig. 3.3), not also here.
         writes_after = _writes_in_range(
             self._notebook_state, self._cell_order, cell_position + 1, len(self._cell_order) - 1
         )
@@ -1839,7 +1839,7 @@ class ReproducibilityEnforcer:
         below = self._cell_order[cell_position + 1:]
         for r in col_reads:
             if any(write_conflicts_read(w, r) for j in below for w in self._writes_of(j, namespace)):
-                continue  # reported as NoReadBeforeWrite
+                continue  # reported as NoReadAboveWrite
             for j in reversed(above):
                 W_j = self._notebook_state.writes.get(j)
                 if not W_j:
@@ -1872,7 +1872,7 @@ class ReproducibilityEnforcer:
         - Col(df, x) ▷ Col(df, x) = true → same column read+write is a violation
         - Var(x) ▷ Var(x) = true → variable reassignment + read is a violation
 
-        Formal ref: main.tex §3.2, FORMAL_DEVELOPMENT.md §3.2, line 176
+        Formal ref: supplement Def. 2.1, FORMAL_DEVELOPMENT.md §3.2, line 176
 
         Wᵢ is the canonical tracking-derived write set (Var for rebinds,
         Col for column writes, Rows/Cols for structural mutations, File

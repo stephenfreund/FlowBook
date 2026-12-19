@@ -664,7 +664,7 @@ class TestEdgeCases:
         )
 
         # Cell C: REBINDS df without column info. Rebinding a variable an
-        # earlier cell read is a NoWriteAfterRead violation under the
+        # earlier cell read is a NoWriteBelowRead violation under the
         # syntactic predicate (Var(df) ∈ Wᶜ ∩ R_b); accept it so staleness
         # still propagates (a rejected cell propagates nothing).
         df_modified = df.copy()

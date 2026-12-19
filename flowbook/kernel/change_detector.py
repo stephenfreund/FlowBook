@@ -566,7 +566,7 @@ def compute_cell_write_locs(
       (Var), column changes (Col), row-count/index changes (Rows), dtype
       changes (Col+Cols) actually detected by the checkpoint diff.
 
-    This is the single builder used by NoReadAndWrite, NoWriteAfterRead,
+    This is the single builder used by NoReadAndWrite, NoWriteBelowRead,
     ForwardStale, and BackwardStale, so that no predicate can silently drop
     a class of write locations again (audit item 6; previously three
     divergent builders caused exactly that: H2/M3/M4).

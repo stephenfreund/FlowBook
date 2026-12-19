@@ -59,13 +59,13 @@ WriteLoc ::= Var(x)        -- variable completely replaced
 
 Read locations are recorded by runtime instrumentation during cell execution. FlowBook wraps DataFrame/Series access to observe what each cell touches.
 
-| ReadLoc     | Generated when                                                                  | Examples                                                 |
-| ----------- | ------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `Var(x)`    | Variable `x` is read and has no column/structural detail (scalars, lists, etc.) | `y = x + 1`, `print(config)`, `len(my_list)`             |
-| `Col(d, c)` | Column `c` of DataFrame `d` is accessed for computation                         | `df['price'].sum()`, `df.price.mean()`, `df.loc[:, 'x']` |
-| `Cols(d)`   | A column-structure attribute is accessed, or the whole frame is read            | `df.columns`, `df.dtypes`, `for col in df:`, `print(df)`, `df.describe()`, `df.to_csv(p)` |
-| `Rows(d)`   | A row-structure attribute is explicitly accessed                                | `df.index`, `len(df)`, `df.empty`                        |
-| `File(p)`   | A file at path `p` is read (content, or a metadata probe of a path the cell does not then write) before being written in the same cell | `pd.read_csv('data.csv')`, `open('config.json').read()`, `os.path.exists('in.csv')` |
+| ReadLoc     | Generated when                                                                                                                         | Examples                                                                                  |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `Var(x)`    | Variable `x` is read and has no column/structural detail (scalars, lists, etc.)                                                        | `y = x + 1`, `print(config)`, `len(my_list)`                                              |
+| `Col(d, c)` | Column `c` of DataFrame `d` is accessed for computation                                                                                | `df['price'].sum()`, `df.price.mean()`, `df.loc[:, 'x']`                                  |
+| `Cols(d)`   | A column-structure attribute is accessed, or the whole frame is read                                                                   | `df.columns`, `df.dtypes`, `for col in df:`, `print(df)`, `df.describe()`, `df.to_csv(p)` |
+| `Rows(d)`   | A row-structure attribute is explicitly accessed                                                                                       | `df.index`, `len(df)`, `df.empty`                                                         |
+| `File(p)`   | A file at path `p` is read (content, or a metadata probe of a path the cell does not then write) before being written in the same cell | `pd.read_csv('data.csv')`, `open('config.json').read()`, `os.path.exists('in.csv')`       |
 
 **Cross-cutting attributes.** Some attributes reveal both column and row structure — `df.shape`, `df.values`, `df.T`, `df.axes`, `df.size`. For these, the tracking layer emits _both_ `Cols(d)` and `Rows(d)`. This ensures the read is sensitive to structural changes on either dimension.
 
@@ -76,10 +76,11 @@ Read locations are recorded by runtime instrumentation during cell execution. Fl
 **Reads through derived frames.** A frame computed from tracked frames (`df[mask]`, `df.head()`, `df.isnull()`, a merge, a concat) is linked to its sources through pandas' `__finalize__` hook. A column read on the derived frame becomes a read of the same column on the source; a read of a column the source does not have (or a whole-frame read) becomes a read of every source column and of `Cols` of the source.
 
 **Precision exceptions.**
+
 - `query`/`eval`: only the names the expression uses are column reads; assignment targets in `eval` are writes.
 - `apply(axis=1)` with a lambda or function that only uses `row['c']` / `row.c` reads exactly those columns; anything else reads the whole frame.
 - `df.c = v`: a pure column write (pandas' internal lookup of the existing column is not recorded).
-- **Reads after the cell's own column write.** Once the cell has written a column, or the column set, of `d` (or of a frame `d` was derived from), a later `Cols(d)` read in the same cell is not an input: rerunning the cell writes the same columns again. Such reads are not recorded; the row part of a cross-cutting read (`shape`, `size`, …) still records `Rows(d)`. A column-set read *before* the write (`df[f'c{len(df.columns)}'] = 0`) is still an input and still conflicts.
+- **Reads after the cell's own column write.** Once the cell has written a column, or the column set, of `d` (or of a frame `d` was derived from), a later `Cols(d)` read in the same cell is not an input: rerunning the cell writes the same columns again. Such reads are not recorded; the row part of a cross-cutting read (`shape`, `size`, …) still records `Rows(d)`. A column-set read _before_ the write (`df[f'c{len(df.columns)}'] = 0`) is still an input and still conflicts.
 
 **Attribute classification.** The mapping from individual attribute names (e.g., `"columns"`, `"index"`, `"shape"`) to `Cols(d)` / `Rows(d)` / both happens in the tracking layer (`column_tracking.py`), not in the conflict relation. The ▷ relation only sees `Cols` and `Rows` — it has no knowledge of individual attribute names.
 
@@ -89,18 +90,18 @@ Write locations come from two sources: (1) diffing memory checkpoints taken befo
 
 The `change_detector` module parses the structured diff tree into typed `Change` objects, which are then converted to `WriteLoc` values. Structural mutations (row changes, index changes, dtype changes, column deletions) are recorded at operation time by monkey patches in `column_tracking.py` and flow through `TrackingData` into `tracking_to_writelocset()`.
 
-| WriteLoc    | Detected when                                                   | Examples                                                      |
-| ----------- | --------------------------------------------------------------- | ------------------------------------------------------------- |
-| `Var(x)`    | Variable `x` was reassigned, or a non-DataFrame object mutated  | `x = 10`, `config['key'] = val`, `df = pd.DataFrame(...)`     |
-| `Col(d, c)` | Column `c` was added, modified, or deleted                      | `df['price'] *= 1.1`, `df['new'] = vals`, `del df['old']`     |
+| WriteLoc    | Detected when                                                                                         | Examples                                                                                        |
+| ----------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `Var(x)`    | Variable `x` was reassigned, or a non-DataFrame object mutated                                        | `x = 10`, `config['key'] = val`, `df = pd.DataFrame(...)`                                       |
+| `Col(d, c)` | Column `c` was added, modified, or deleted                                                            | `df['price'] *= 1.1`, `df['new'] = vals`, `del df['old']`                                       |
 | `Cols(d)`   | Column structure changed in place: dtype change, or the column set changed (labels renamed, replaced) | `df['x'] = df['x'].astype(float)`, `df.rename(columns=..., inplace=True)`, `df.columns = [...]` |
-| `Rows(d)`   | Row mutations or index changes recorded by monkey patch         | `df.loc[len(df)] = row`, `df.index = labels`, `df.reset_index(inplace=True)` |
-| `File(p)`   | File at path `p` was written during execution                   | `df.to_csv('out.csv')`, `open('result.json', 'w').write(...)` |
-| `File(*)`   | A shell cell magic (`%%bash`, `%%sh`, `%%script`, `%%system`) ran: its file effects are unknown | `%%bash` |
+| `Rows(d)`   | Row mutations or index changes recorded by monkey patch                                               | `df.loc[len(df)] = row`, `df.index = labels`, `df.reset_index(inplace=True)`                    |
+| `File(p)`   | File at path `p` was written during execution                                                         | `df.to_csv('out.csv')`, `open('result.json', 'w').write(...)`                                   |
+| `File(*)`   | A shell cell magic (`%%bash`, `%%sh`, `%%script`, `%%system`) ran: its file effects are unknown       | `%%bash`                                                                                        |
 
 **Element-wise updates are a read and a write.** `df.loc[rows, 'c'] = v`, `df.iloc[rows, j] = v`, `df.at[r, 'c'] = v` and `df.iat[r, j] = v` with a row selector other than `:` keep the column's other values, so they record `Col(d, c)` as a read **and** a write (paper Fig. 5b; decision D-B). On a column from an earlier cell this is a NoReadAndWrite violation; on a column the cell itself created first it is allowed (the read is masked by the earlier write).
 
-**In-place column-set changes.** `rename(columns=..., inplace=True)` and `df.columns = [...]` record `Cols(d)`, `Col(d, c)` for every label that disappeared and every label that appeared; they do not record `Rows(d)` (CR-3). `df.index = labels` records `Rows(d)`. (Pandas' `DataFrame._set_axis` takes the *BlockManager* axis, where columns are 0 and the index is 1; the earlier patch had these swapped.)
+**In-place column-set changes.** `rename(columns=..., inplace=True)` and `df.columns = [...]` record `Cols(d)`, `Col(d, c)` for every label that disappeared and every label that appeared; they do not record `Rows(d)` (CR-3). `df.index = labels` records `Rows(d)`. (Pandas' `DataFrame._set_axis` takes the _BlockManager_ axis, where columns are 0 and the index is 1; the earlier patch had these swapped.)
 
 **Pseudo-locations.** Configuration magics (`%matplotlib <backend>`, `%config`, `%load_ext`, `%autoreload`, `%precision`, `%xmode`, …) write a pseudo-location `Var('%name')`, and every other cell reads every such location, so a later change of configuration stales the cells below and is checked by the predicates like any other write.
 
@@ -118,12 +119,12 @@ This is a 5 x 5 matrix — 5 write types against 5 read types — and it is the 
 
 > **`True`** means the write invalidates the read (the cell that did the read is now stale).
 
-| Write `w` ↓ \ Read `r` → | **Var(x')** | **Col(d', c')**       | **Cols(d')** | **Rows(d')** | **File(p')** |
-| ------------------------ | ----------- | --------------------- | ------------ | ------------ | ------------ |
-| **Var(x)**               | `x = x'`    | —                     | —            | —            | —            |
-| **Col(d, c)**            | —           | `d ≡ d'` AND `c = c'` | `d ≡ d'`     | —            | —            |
-| **Cols(d)**              | —           | `d ≡ d'`              | `d ≡ d'`     | —            | —            |
-| **Rows(d)**              | —           | `d ≡ d'`              | —            | `d ≡ d'`     | —            |
+| Write `w` ↓ \ Read `r` → | **Var(x')** | **Col(d', c')**       | **Cols(d')** | **Rows(d')** | **File(p')**        |
+| ------------------------ | ----------- | --------------------- | ------------ | ------------ | ------------------- |
+| **Var(x)**               | `x = x'`    | —                     | —            | —            | —                   |
+| **Col(d, c)**            | —           | `d ≡ d'` AND `c = c'` | `d ≡ d'`     | —            | —                   |
+| **Cols(d)**              | —           | `d ≡ d'`              | `d ≡ d'`     | —            | —                   |
+| **Rows(d)**              | —           | `d ≡ d'`              | —            | `d ≡ d'`     | —                   |
 | **File(p)**              | —           | —                     | —            | —            | `p = p'` or `p = *` |
 
 (**—** = never conflicts)
@@ -150,12 +151,12 @@ The system uses a direct write-write conflict relation — **▷▷** (`write_co
 
 `write_conflicts_write(w1, w2)` answers: **do writes `w1` and `w2` overlap?** An entry shows the condition under which `w₁ ▷▷ w₂` holds — i.e., executing cell `i` (row) makes cell `j`'s write (column) stale. Comparison operators are the same as in the read-write matrix above: `≡` for DataFrame identity, `=` for string equality.
 
-| w₁ ↓ \ w₂ →   | **Var(x')** | **Col(d', c')**       | **Cols(d')** | **Rows(d')** | **File(p')** |
-| ------------- | ----------- | --------------------- | ------------ | ------------ | ------------ |
-| **Var(x)**    | `x = x'`    | —                     | —            | —            | —            |
-| **Col(d, c)** | —           | `d ≡ d'` AND `c = c'` | `d ≡ d'`     | `d ≡ d'`     | —            |
-| **Cols(d)**   | —           | `d ≡ d'`              | `d ≡ d'`     | —            | —            |
-| **Rows(d)**   | —           | `d ≡ d'`              | —            | `d ≡ d'`     | —            |
+| w₁ ↓ \ w₂ →   | **Var(x')** | **Col(d', c')**       | **Cols(d')** | **Rows(d')** | **File(p')**                    |
+| ------------- | ----------- | --------------------- | ------------ | ------------ | ------------------------------- |
+| **Var(x)**    | `x = x'`    | —                     | —            | —            | —                               |
+| **Col(d, c)** | —           | `d ≡ d'` AND `c = c'` | `d ≡ d'`     | `d ≡ d'`     | —                               |
+| **Cols(d)**   | —           | `d ≡ d'`              | `d ≡ d'`     | —            | —                               |
+| **Rows(d)**   | —           | `d ≡ d'`              | —            | `d ≡ d'`     | —                               |
 | **File(p)**   | —           | —                     | —            | —            | `p = p'` or `p = *` or `p' = *` |
 
 (**—** = no write-write conflict)

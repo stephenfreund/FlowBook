@@ -128,7 +128,7 @@ function buildReasonView(
       return { type: 'writer_conflict', message: 'Write conflict detected' };
 
     case 'no_read_before_write':
-      // NoReadBeforeWrite failed — reads from a later cell (forward
+      // NoReadAboveWrite failed — reads from a later cell (forward
       // contamination).
       if (loc && ref) {
         return {
@@ -202,7 +202,7 @@ function buildReasonView(
       };
 
     case 'no_write_after_read':
-      // NoWriteAfterRead failed — wrote a location read by an earlier cell
+      // NoWriteBelowRead failed — wrote a location read by an earlier cell
       // (backward mutation).
       if (loc && ref) {
         return {

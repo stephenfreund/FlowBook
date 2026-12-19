@@ -632,7 +632,7 @@ def no_read_and_write(R_i: ReadLocSet, W_i: WriteLocSet) -> WriteLocSet:
 
 def no_read_before_write(R_i: ReadLocSet, W_after: WriteLocSet) -> WriteLocSet:
     """
-    NoReadBeforeWrite(R, W, i) — Rᵢ ∩ W_{i+1..n} = ∅
+    NoReadAboveWrite(R, W, i) — Rᵢ ∩ W_{i+1..n} = ∅
 
     Returns the WriteLocs from later cells that conflict with cell i's reads.
     Empty means predicate holds (no forward contamination).
@@ -644,7 +644,7 @@ def no_read_before_write(R_i: ReadLocSet, W_after: WriteLocSet) -> WriteLocSet:
 
 def no_write_after_read(W_i: WriteLocSet, R_before: ReadLocSet) -> WriteLocSet:
     """
-    NoWriteAfterRead(R, W, i) — Wᵢ ∩ R_{1..i-1} = ∅
+    NoWriteBelowRead(R, W, i) — Wᵢ ∩ R_{1..i-1} = ∅
 
     Returns the WriteLocs from cell i that conflict with earlier cells' reads.
     Empty means predicate holds (no backward mutation).

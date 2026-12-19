@@ -1,5 +1,5 @@
 """
-Tests derived from examples in the FlowBook paper (main.tex).
+Tests derived from examples in the FlowBook paper (main paper).
 
 Each test class corresponds to a specific figure or example from the paper,
 with test methods that verify FlowBook's behavior matches exactly what the
@@ -64,9 +64,9 @@ class TestFigure5_PredicateViolations:
 
     These are the four litmus tests showing one violation per predicate:
       1. NoReadAndWrite:  R_i ∩ W_i ≠ ∅
-      2. WriteBeforeRead: R_i ⊄ W_{1..i-1}
-      3. NoReadBeforeWrite: R_i ∩ W_{i+1..n} ≠ ∅
-      4. NoWriteAfterRead: W_i ∩ R_{1..i-1} ≠ ∅
+      2. WriteAboveRead: R_i ⊄ W_{1..i-1}
+      3. NoReadAboveWrite: R_i ∩ W_{i+1..n} ≠ ∅
+      4. NoWriteBelowRead: W_i ∩ R_{1..i-1} ≠ ∅
     """
 
     def setup_method(self):
@@ -108,7 +108,7 @@ class TestFigure5_PredicateViolations:
         assert "x" in err.locations
 
     # ------------------------------------------------------------------
-    # Test 2: WriteBeforeRead violation (Figure 5, panel 2)
+    # Test 2: WriteAboveRead violation (Figure 5, panel 2)
     #
     # @C: df = pd.read_csv("data.csv")   [not yet executed]
     # @D: print(df.head())
@@ -118,9 +118,9 @@ class TestFigure5_PredicateViolations:
 
     def test_write_before_read_violation(self):
         """
-        Figure 5.2: Cell D reads df, but C above hasn't been run → WriteBeforeRead violation.
+        Figure 5.2: Cell D reads df, but C above hasn't been run → WriteAboveRead violation.
 
-        The implementation only flags WriteBeforeRead for variables not in the
+        The implementation only flags WriteAboveRead for variables not in the
         namespace (undefined reads). To match the paper, df must not exist.
         """
         self.helper.set_cell_order(["c", "d"])
@@ -140,7 +140,7 @@ class TestFigure5_PredicateViolations:
         assert "df" in err.locations
 
     # ------------------------------------------------------------------
-    # Test 3: NoReadBeforeWrite violation (Figure 5, panel 3)
+    # Test 3: NoReadAboveWrite violation (Figure 5, panel 3)
     #
     # @E: df["price"].mean()
     # @F: df["price"] = [100, 200, 300]
@@ -150,7 +150,7 @@ class TestFigure5_PredicateViolations:
     # ------------------------------------------------------------------
 
     def test_no_read_before_write_violation(self):
-        """Figure 5.3: Cell E reads df["price"] written by F below → NoReadBeforeWrite violation."""
+        """Figure 5.3: Cell E reads df["price"] written by F below → NoReadAboveWrite violation."""
         self.helper.set_cell_order(["e", "f"])
 
         # First, a setup cell that creates df (implicit: some cell wrote df)
@@ -187,7 +187,7 @@ class TestFigure5_PredicateViolations:
             f"Expected NO_READ_BEFORE_WRITE, got {[e.error_type for e in result_e.errors]}"
 
     # ------------------------------------------------------------------
-    # Test 4: NoWriteAfterRead violation (Figure 5, panel 4)
+    # Test 4: NoWriteBelowRead violation (Figure 5, panel 4)
     #
     # @G: data = np.array([1, 2, 3])
     # @H: np.mean(data)
@@ -198,7 +198,7 @@ class TestFigure5_PredicateViolations:
     # ------------------------------------------------------------------
 
     def test_no_write_after_read_violation(self):
-        """Figure 5.4: Cell I writes data already read by H above → NoWriteAfterRead violation."""
+        """Figure 5.4: Cell I writes data already read by H above → NoWriteBelowRead violation."""
         self.helper.set_cell_order(["g", "h", "i"])
 
         data_1 = np.array([1, 2, 3])
@@ -329,7 +329,7 @@ class TestFigure6_StalenessScenarios:
         )
         # M reads no variables not written by cells above, but "y" is not
         # written by any cell above M. However, M only writes y, doesn't
-        # read it, so WriteBeforeRead doesn't apply (reads is empty).
+        # read it, so WriteAboveRead doesn't apply (reads is empty).
         assert not _has_error(result_m, ErrorType.NO_WRITE_AFTER_READ)
 
         # Run L: y = 10
@@ -630,7 +630,7 @@ class TestMotivatingExample_Healthcare:
         Section 2: Insert D after C: df["age"] = normalize(df["age"]).
 
         D both reads and writes df["age"] → NoReadAndWrite violation.
-        Also D writes df["age"] already read by C above → NoWriteAfterRead violation.
+        Also D writes df["age"] already read by C above → NoWriteBelowRead violation.
 
         Paper says FlowBook reports both violations:
           "Both reads and writes df["age"]"
@@ -664,7 +664,7 @@ class TestMotivatingExample_Healthcare:
         assert _has_error(result_d, ErrorType.NO_READ_AND_WRITE), \
             f"Expected NO_READ_AND_WRITE error, got {[e.error_type for e in result_d.errors]}"
 
-        # 2. NoWriteAfterRead: writes df["age"] already read by C above
+        # 2. NoWriteBelowRead: writes df["age"] already read by C above
         assert _has_error(result_d, ErrorType.NO_WRITE_AFTER_READ), \
             f"Expected NO_WRITE_AFTER_READ error, got {[e.error_type for e in result_d.errors]}"
 
@@ -872,7 +872,7 @@ class TestIPyflowComparison:
     But top-to-bottom would show only (a: 6) since C hasn't run yet.
 
     FlowBook detects this: when B is run after C, B reads df['b']
-    which was written by C below → NoReadBeforeWrite violation.
+    which was written by C below → NoReadAboveWrite violation.
     """
 
     def setup_method(self):
@@ -1040,11 +1040,11 @@ class TestPredicateCombinations:
 
     def test_write_before_read_undefined_variable(self):
         """
-        WriteBeforeRead fires when variable is not in namespace.
+        WriteAboveRead fires when variable is not in namespace.
 
         @A: (not yet executed, would write x)
         @B: y = 1
-        @C: z = x + y   ← x not in namespace (WriteBeforeRead)
+        @C: z = x + y   ← x not in namespace (WriteAboveRead)
 
         Scenario: Run B, then C (skipping A). x doesn't exist.
         """
@@ -1067,7 +1067,7 @@ class TestPredicateCombinations:
             writes={"z"},
             continue_on_violation=True,
         )
-        # x not in namespace and not written by any cell above → WriteBeforeRead
+        # x not in namespace and not written by any cell above → WriteAboveRead
         assert _has_error(result_c, ErrorType.WRITE_BEFORE_READ), \
             f"Expected WRITE_BEFORE_READ, got {[e.error_type for e in result_c.errors]}"
 

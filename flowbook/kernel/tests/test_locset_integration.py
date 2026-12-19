@@ -204,7 +204,7 @@ class TestForwardStalenessColumnPrecision:
 
 
 class TestForwardContaminationColumnPrecision:
-    """Forward contamination (NoReadBeforeWrite) uses the otimes operator."""
+    """Forward contamination (NoReadAboveWrite) uses the otimes operator."""
 
     def setup_method(self):
         self.helper = ReproducibilityTestHelper()
@@ -262,7 +262,7 @@ class TestForwardContaminationColumnPrecision:
 
 
 class TestBackwardMutationColumnPrecision:
-    """Backward mutation (NoWriteAfterRead) uses the otimes operator."""
+    """Backward mutation (NoWriteBelowRead) uses the otimes operator."""
 
     def setup_method(self):
         self.helper = ReproducibilityTestHelper()
@@ -423,7 +423,7 @@ class TestAttributeConflictsAlwaysEnforced:
         )
         # B mutates the column structure of df which A read -> backward violation
         assert result.has_errors()
-        # Specifically, Col(df, y) ▷ Cols(df) fires NoWriteAfterRead against A.
+        # Specifically, Col(df, y) ▷ Cols(df) fires NoWriteBelowRead against A.
         assert _has_error(result, ErrorType.NO_WRITE_AFTER_READ)
 
     def test_no_structural_off_mode(self):

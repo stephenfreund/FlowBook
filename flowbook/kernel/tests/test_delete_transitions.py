@@ -1052,7 +1052,7 @@ class TestDeleteCombinedAdvanced:
         """A writes x, B writes y reads x. Delete A.
 
         ForwardStale: B reads x, A wrote x → B stale.
-        Note: A cannot read y (B writes y → NoWriteAfterRead would trigger).
+        Note: A cannot read y (B writes y → NoWriteBelowRead would trigger).
         """
         self.helper.set_cell_order(["a", "b"])
         self.helper.execute_cell(

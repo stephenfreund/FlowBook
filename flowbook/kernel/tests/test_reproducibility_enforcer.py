@@ -2981,7 +2981,7 @@ class TestStaleness:
         Scenario: A reads x, B is clean, then C writes x (accepted).
         After C runs, A should be marked stale (W_C ∩ R_A = {x} ≠ ∅).
 
-        Uses continue_on_violation=True because C triggers NoWriteAfterRead
+        Uses continue_on_violation=True because C triggers NoWriteBelowRead
         error (C writes x that A read). When accepted, staleness propagates.
         """
         # A reads x (clean cell that read x)
@@ -3023,7 +3023,7 @@ class TestStaleness:
     def test_backward_staleness_only_affects_clean_cells(self):
         """BackwardStale should only mark clean cells as stale, not already-stale cells.
 
-        Uses continue_on_violation=True because C triggers NoWriteAfterRead
+        Uses continue_on_violation=True because C triggers NoWriteBelowRead
         error (C writes to x that A and B read). When accepted, staleness propagates.
         """
         # A reads x
@@ -3097,13 +3097,13 @@ class TestClearStalenessOnError:
         return namespace
 
     def test_forward_stale_cleared_on_forward_contamination_error(self):
-        """FORWARD_STALE reason is cleared when NoReadBeforeWrite error occurs.
+        """FORWARD_STALE reason is cleared when NoReadAboveWrite error occurs.
 
         Scenario:
         1. A writes x, B reads x (B is clean)
         2. A is re-run, marking B as FORWARD_STALE
         3. C writes x (after B in order)
-        4. B is re-run and triggers NoReadBeforeWrite (forward contamination)
+        4. B is re-run and triggers NoReadAboveWrite (forward contamination)
         5. B's staleness should only show the error reason, not FORWARD_STALE
         """
         # Step 1: A writes x
@@ -3150,7 +3150,7 @@ class TestClearStalenessOnError:
             tracking=make_tracking(reads=set(), writes={"x"}),
         )
 
-        # Step 4: B is re-run and triggers NoReadBeforeWrite
+        # Step 4: B is re-run and triggers NoReadAboveWrite
         self._save_pre_checkpoint("b", {"x": 2000, "y": 10})
         ns_b2 = self._make_namespace({"x": 2000, "y": 20})
         result_b = self.sdc.check(
@@ -3291,9 +3291,9 @@ class TestStalenessAlwaysComputed:
         assert "c" in result.stale_cells or not self.sdc._notebook_state.is_clean("c")
 
     def test_forward_stale_computed_with_no_write_after_read_error(self):
-        """ForwardStale is computed when NoWriteAfterRead error is accepted.
+        """ForwardStale is computed when NoWriteBelowRead error is accepted.
 
-        Scenario: A reads x, then B writes x (NoWriteAfterRead violation, accepted).
+        Scenario: A reads x, then B writes x (NoWriteBelowRead violation, accepted).
         C should be marked stale because B changed x that C reads.
         """
         # A reads x
@@ -3317,7 +3317,7 @@ class TestStalenessAlwaysComputed:
         )
         assert self.sdc._notebook_state.is_clean("c")
 
-        # B writes x (triggers NoWriteAfterRead against A, accepted)
+        # B writes x (triggers NoWriteBelowRead against A, accepted)
         self._save_pre_checkpoint("b", {"x": 1, "y": 10})
         ns_b = self._make_namespace({"x": 999, "y": 10})
         result = self.sdc.check(
@@ -3328,7 +3328,7 @@ class TestStalenessAlwaysComputed:
             continue_on_violation=True,
         )
 
-        # B should have NoWriteAfterRead error
+        # B should have NoWriteBelowRead error
         assert result.has_errors()
         assert any(e.error_type.value == "no_write_after_read" for e in result.errors)
 
@@ -3338,7 +3338,7 @@ class TestStalenessAlwaysComputed:
     def test_backward_stale_computed_with_error(self):
         """BackwardStale is computed when error is accepted.
 
-        Scenario: A reads x, then C writes x (accepted NoWriteAfterRead).
+        Scenario: A reads x, then C writes x (accepted NoWriteBelowRead).
         A should be marked stale (BackwardStale) because C's writes persist.
         """
         # A reads x
@@ -3352,7 +3352,7 @@ class TestStalenessAlwaysComputed:
         )
         assert self.sdc._notebook_state.is_clean("a")
 
-        # C writes x (triggers NoWriteAfterRead against A, accepted)
+        # C writes x (triggers NoWriteBelowRead against A, accepted)
         self._save_pre_checkpoint("c", {"x": 1, "y": 10})
         ns_c = self._make_namespace({"x": 999, "y": 10})
         result = self.sdc.check(
@@ -3363,7 +3363,7 @@ class TestStalenessAlwaysComputed:
             continue_on_violation=True,
         )
 
-        # C should have NoWriteAfterRead error
+        # C should have NoWriteBelowRead error
         assert result.has_errors()
 
         # A should be marked stale (BackwardStale was computed)
@@ -3384,7 +3384,7 @@ class TestStalenessAlwaysComputed:
             tracking=make_tracking(reads={"x"}, writes=set()),
         )
 
-        # B writes x (triggers NoWriteAfterRead against A)
+        # B writes x (triggers NoWriteBelowRead against A)
         self._save_pre_checkpoint("b", {"x": 1})
         ns_b = self._make_namespace({"x": 999})
         result = self.sdc.check(
@@ -3405,7 +3405,7 @@ class TestStalenessAlwaysComputed:
 
         Scenario: B reads and writes x, which triggers:
         - NoReadAndWrite (reads and writes same variable)
-        - NoWriteAfterRead (if A read x first)
+        - NoWriteBelowRead (if A read x first)
 
         Downstream cell C should still be marked stale.
         """
@@ -3429,7 +3429,7 @@ class TestStalenessAlwaysComputed:
             tracking=make_tracking(reads={"x"}, writes={"y"}),
         )
 
-        # B reads and writes x (triggers both NoReadAndWrite and NoWriteAfterRead, accepted)
+        # B reads and writes x (triggers both NoReadAndWrite and NoWriteBelowRead, accepted)
         self._save_pre_checkpoint("b", {"x": 1, "y": 10})
         ns_b = self._make_namespace({"x": 999, "y": 10})
         result = self.sdc.check(
@@ -4856,7 +4856,7 @@ class TestColumnAliasExpansion:
 
         # Cell C: writes x['col'] IN PLACE (modifying through alias).
         # Since Cell A (earlier) read p['col'] and C writes x['col'] (alias for p),
-        # this triggers a NoWriteAfterRead violation. We use continue_on_violation=True
+        # this triggers a NoWriteBelowRead violation. We use continue_on_violation=True
         # to allow staleness computation even with the violation, since we're testing
         # that alias expansion correctly identifies the staleness relationship.
         # The mutation hits the SAME object A read (identity preserved for
@@ -6039,7 +6039,7 @@ class TestColumnRerunNoSpuriousStaleness:
 
 class TestForwardContaminationStructuralRead:
     """Test that reading a structural attribute (df.shape) after a later cell
-    adds a column triggers NoReadBeforeWrite (forward contamination).
+    adds a column triggers NoReadAboveWrite (forward contamination).
 
     Scenario:
         A (pos 0): df = pd.DataFrame({"y": [1,2,3]})  → writes Var(df)
@@ -6048,7 +6048,7 @@ class TestForwardContaminationStructuralRead:
 
     Run A→C→B. When B executes, it reads df.shape which includes the column
     added by C. This is not rerun-consistent: top-to-bottom A→B→C would give
-    df.shape = (3,1) but A→C→B gives (3,2). NoReadBeforeWrite should catch this
+    df.shape = (3,1) but A→C→B gives (3,2). NoReadAboveWrite should catch this
     because Col(df, x) ▷ Cols(df) = true (shape maps to Cols read).
     """
 
@@ -6112,11 +6112,11 @@ class TestForwardContaminationStructuralRead:
             ),
         )
 
-        # NoReadBeforeWrite should FAIL: C (pos 2) adds a column to df,
+        # NoReadAboveWrite should FAIL: C (pos 2) adds a column to df,
         # and B (pos 1) reads df.shape which is affected.
         # Col(df, x) ▷ Cols(df) = true (shape maps to Cols read)
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite error. "
+            f"B should have NoReadAboveWrite error. "
             f"B reads Attr(df, shape), C wrote Col(df, x). "
             f"errors={result_b.errors}, "
             f"read_locs={result_b.read_locs}, "
@@ -6132,7 +6132,7 @@ class TestForwardContaminationStructuralRead:
 
         After C runs twice, its typed_changes no longer contain ColumnAdded
         (column already exists). But the stored writes from C's first run
-        included Col(df, x). The NoReadBeforeWrite check should still
+        included Col(df, x). The NoReadAboveWrite check should still
         detect the conflict because C's stored WriteLocSet includes Col.
         """
         import pandas as pd
@@ -6204,7 +6204,7 @@ class TestForwardContaminationStructuralRead:
         # the structural impact — df has a column 'x' that wouldn't exist
         # in a clean top-to-bottom run at B's position.
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite error after A→C→C→B. "
+            f"B should have NoReadAboveWrite error after A→C→C→B. "
             f"B reads Attr(df, shape), C added column x. "
             f"errors={result_b.errors}, "
             f"C_typed_changes={self.sdc._notebook_state.get_typed_changes('c')}, "
@@ -6289,7 +6289,7 @@ class TestStructuralProvenanceIntegration:
                                    make_tracking(reads={"df"}, writes=set(), structural_reads={"df": {"shape"}}))
 
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite: Col(df, b) ▷ Attr(df, shape). "
+            f"B should have NoReadAboveWrite: Col(df, b) ▷ Attr(df, shape). "
             f"errors={result_b.errors}, C_writes={self.sdc._notebook_state.writes.get('c', frozenset())}"
         )
         assert result_b.errors[0].error_type == ErrorType.NO_READ_BEFORE_WRITE
@@ -6334,7 +6334,7 @@ class TestStructuralProvenanceIntegration:
                                    make_tracking(reads={"df"}, writes=set(), structural_reads={"df": {"shape"}}))
 
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite: Rows(df) ▷ Attr(df, shape). "
+            f"B should have NoReadAboveWrite: Rows(df) ▷ Attr(df, shape). "
             f"errors={result_b.errors}, C_writes={self.sdc._notebook_state.writes.get('c', frozenset())}"
         )
         assert result_b.errors[0].error_type == ErrorType.NO_READ_BEFORE_WRITE
@@ -6379,7 +6379,7 @@ class TestStructuralProvenanceIntegration:
                                    make_tracking(reads={"df"}, writes=set(), structural_reads={"df": {"index"}}))
 
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite: Attr(df, index) ▷ Attr(df, index). "
+            f"B should have NoReadAboveWrite: Attr(df, index) ▷ Attr(df, index). "
             f"errors={result_b.errors}, C_writes={self.sdc._notebook_state.writes.get('c', frozenset())}"
         )
         assert result_b.errors[0].error_type == ErrorType.NO_READ_BEFORE_WRITE
@@ -6422,7 +6422,7 @@ class TestStructuralProvenanceIntegration:
                                    make_tracking(reads={"df"}, writes=set(), structural_reads={"df": {"dtypes"}}))
 
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite: Attr(df, dtypes) ▷ Attr(df, dtypes). "
+            f"B should have NoReadAboveWrite: Attr(df, dtypes) ▷ Attr(df, dtypes). "
             f"errors={result_b.errors}, C_writes={self.sdc._notebook_state.writes.get('c', frozenset())}"
         )
         assert result_b.errors[0].error_type == ErrorType.NO_READ_BEFORE_WRITE
@@ -6454,7 +6454,7 @@ class TestStructuralProvenanceIntegration:
                                    make_tracking(reads={"df"}, writes=set(), structural_reads={"df": {"shape"}}))
 
         assert result_b.has_errors(), (
-            f"B should have NoReadBeforeWrite: Col(df, a) ▷ Attr(df, shape). "
+            f"B should have NoReadAboveWrite: Col(df, a) ▷ Attr(df, shape). "
             f"errors={result_b.errors}, C_writes={self.sdc._notebook_state.writes.get('c', frozenset())}"
         )
         assert result_b.errors[0].error_type == ErrorType.NO_READ_BEFORE_WRITE
