@@ -21,8 +21,9 @@ this audit now passes and has had its marker removed; the only strict xfails lef
 documented limitations in `test_conformance_realkernel.py` (class attributes, `%diagnostic`, state outside the
 namespace). Items not done, with reasons, are in the plan's status notes. In short:
 
-- 2.6: rollback still rebinds unchanged variables (object identity changes); a view whose base is not a
-  namespace value is copied on its own.
+- 2.6: rollback rebinds names to checkpoint copies, so an object a rejected cell mutated in place keeps the
+  mutation for references held outside the namespace. Documented as a limitation (`FORMAL_DEVELOPMENT.md` §9.4,
+  strict xfail `test_rollback_leaves_outside_reference_mutated`).
 - 5.6: no `structure_rev` (two clients cannot share a counter); MCP's whole-notebook Contents API PUT can still
   revert a JupyterLab move made between its re-read and its PUT.
 - 6.1: test classes named after the old figure numbers were not renamed.

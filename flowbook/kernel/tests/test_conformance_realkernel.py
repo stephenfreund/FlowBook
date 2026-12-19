@@ -377,3 +377,20 @@ def test_function_state_mutation(notebook, tmp_path, monkeypatch, name):
     assert rejected(s, "B") or not s.all_clean()
     if s.all_clean():
         assert_output_consistent(notebook, s)
+
+
+@pytest.mark.xfail(strict=True, reason="limitation: rollback restores the namespace by rebinding "
+                                       "names to checkpoint copies; an object the rejected cell "
+                                       "mutated in place keeps the mutation, and references held "
+                                       "outside the namespace still see it")
+def test_rollback_leaves_outside_reference_mutated(notebook, tmp_path, monkeypatch):
+    (tmp_path / "probe_mod.py").write_text("REF = None\n")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    s = notebook({"A": "import probe_mod\nx = [1, 2]\nprobe_mod.REF = x",
+                  "B": "print(x)",
+                  "C": "x.append(3)",                  # NoWriteBelowRead: rejected, rolled back
+                  "D": "print(probe_mod.REF)"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert rejected(s, "C")
+    assert s.run("B") == "[1, 2]"                      # the namespace binding is restored
+    assert s.run("D") == "[1, 2]"                      # fails: the original object keeps the append
