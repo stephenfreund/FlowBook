@@ -45,6 +45,8 @@ class ReasonType(str, Enum):
     NO_WRITE_AFTER_READ = "no_write_after_read"  # was BACKWARD_MUTATION - cell wrote to location read by earlier cell
     UNRECOVERABLE_MUTATION = "unrecoverable_mutation"  # in-place mutation without rebinding
     STALE_READ = "stale_read"  # reads a location whose last writer is stale (opt-in, FLOWBOOK_REJECT_STALE_READS)
+    EXECUTION_ERROR = "execution_error"  # last run raised; state rolled back, recorded output is the error
+    ACCEPTED_VIOLATION = "accepted_violation"  # violation accepted via continue_after_violation (not rerun consistent)
 
 
 # =============================================================================
@@ -368,5 +370,7 @@ class CellStateSnapshot:
     execution_seq: Optional[int]
     structural_reads_values: Optional[Dict[str, Dict[str, str]]]
     typed_changes: Optional[List["Change"]]
+    fingerprint: Optional[str] = None
+    frame_columns: Optional[Dict[str, Any]] = None
 
 

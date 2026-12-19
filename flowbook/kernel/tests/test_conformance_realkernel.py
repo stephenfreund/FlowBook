@@ -21,7 +21,9 @@ imported modules' globals) is a stated limitation and also a strict xfail.
 
 import os
 import queue
+import shutil
 import sys
+import tempfile
 import textwrap
 
 import pytest
@@ -54,10 +56,14 @@ class Session:
         self.violations = {}                  # cell_id -> violations of last run
         self.stale = None                     # last reported stale cells
         self.write_locs = {}
-        # jupyter_client picks free ports, then the kernel binds them: under
-        # pytest-xdist another worker can grab one in between. Retry on that.
+        # IPC transport: jupyter_client's TCP mode picks free ports and the
+        # kernel binds them later, so under pytest-xdist another worker can
+        # take one in between (seen as a hang in a zmq send). IPC sockets are
+        # files in a private directory; retry a failed start anyway.
         for attempt in range(3):
-            km = KernelManager(kernel_name="flowbook_kernel")
+            ipc_dir = tempfile.mkdtemp(prefix="fbk-")
+            km = KernelManager(kernel_name="flowbook_kernel", transport="ipc",
+                               ip=os.path.join(ipc_dir, "k"))
             km.kernel_spec.argv[0] = sys.executable
             km.client_class = "flowbook.kernel.flowbook_client.FlowbookKernelClient"
             km.start_kernel(env={**os.environ, "PYDEVD_DISABLE_FILE_VALIDATION": "1"})
@@ -72,13 +78,14 @@ class Session:
                 if attempt == 2:
                     raise
         assert isinstance(kc, FlowbookKernelClient)
-        self.km, self.kc = km, kc
+        self.km, self.kc, self._ipc_dir = km, kc, ipc_dir
 
     def close(self, graceful=False):
         """Stop the kernel. ``graceful=True`` sends a shutdown_request, so the
         kernel's ``do_shutdown`` runs (timings flush, VFS teardown)."""
         self.kc.stop_channels()
         self.km.shutdown_kernel(now=not graceful)
+        shutil.rmtree(self._ipc_dir, ignore_errors=True)
 
     def set_order(self, order):
         """Reorder/delete cells: cells not in ``order`` are dropped (as a

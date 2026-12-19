@@ -31,6 +31,19 @@ def _sync(s):
     s.run("_SYNC")
 
 
+def _run_until_clean(s, limit=20):
+    """Progress (paper §3.6): repeatedly run the first stale cell."""
+    for _ in range(limit):
+        _sync(s)
+        stale = [c for c in s.stale if c != "_SYNC"]
+        if not stale:
+            return
+        s.run(stale[0])
+        if rejected(s, stale[0]):
+            raise AssertionError(f"stuck at {stale[0]}: {s.violations[stale[0]]}")
+    raise AssertionError("no progress")
+
+
 def _set_order(s, order):
     s.set_order(order)
 
@@ -39,19 +52,17 @@ def _set_order(s, order):
 # Soundness: all clean, yet outputs differ from a top-to-bottom run
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-1: MOVE ignores write-write overlap and never marks "
-                                       "the moved cell stale (paper: move = delete + insert)")
 def test_move_past_cell_writing_same_variable(notebook):
     s = notebook({"M": "y = 1", "X": "y = 2", "Z": "print(y)"})
     for c in "MXZ":
         s.run(c)
     _set_order(s, ["X", "M", "Z"])          # move M below X
     _sync(s)
+    assert "M" in s.stale and "Z" in s.stale  # move = delete + insert
+    _run_until_clean(s)
     assert_output_consistent(notebook, s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-2: WriteAboveRead exempts names present in the "
-                                       "namespace, so a read of a name no cell above writes passes")
 def test_read_of_name_no_longer_written_after_edit(notebook):
     s = notebook({"A": "x = 5"})
     s.run("A")
@@ -64,8 +75,6 @@ def test_read_of_name_no_longer_written_after_edit(notebook):
         assert_output_consistent(notebook, s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-2: a read of a name written only by a deleted cell "
-                                       "is accepted")
 def test_read_of_name_whose_only_writer_was_deleted(notebook):
     s = notebook({"A": "x = 5"})
     s.run("A")
@@ -78,8 +87,6 @@ def test_read_of_name_whose_only_writer_was_deleted(notebook):
         assert_output_consistent(notebook, s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-3: dropped Col(df,c) write does not mark the cell "
-                                       "that created df stale (Var vs Col is not a ▷▷ conflict)")
 def test_dropped_column_write_marks_creator_stale(notebook):
     s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'c': [1, 2]})",
                   "B": "df['c'] = [10, 20]",
@@ -88,6 +95,9 @@ def test_dropped_column_write_marks_creator_stale(notebook):
         s.run(c)
     s.run("B", "df['d'] = [0, 0]")           # B stops writing df['c']
     s.run("C")
+    _sync(s)
+    assert "A" in s.stale                     # A must restore df['c']
+    _run_until_clean(s)
     assert_output_consistent(notebook, s)
 
 
@@ -123,8 +133,6 @@ def test_elementwise_update_rejected(notebook, update):
     assert rejected(s, "B")
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-5: NoReadBeforeWrite uses only the later cell's diff, "
-                                       "which omits a rebinding to an unchanged value")
 def test_read_above_writer_whose_rerun_left_value_unchanged(notebook):
     s = notebook({"L": "import random\ny = 2\nt = random.random()"})
     s.run("L")
@@ -137,8 +145,6 @@ def test_read_above_writer_whose_rerun_left_value_unchanged(notebook):
         assert_output_consistent(notebook, s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-6: code executed without a cell id (e.g. a console "
-                                       "attached to the notebook kernel) bypasses all checks")
 def test_execution_without_cell_id_is_not_invisible(notebook):
     s = notebook({"A": "x = 1", "B": "print(x)"})
     s.run("A")
@@ -201,8 +207,6 @@ def test_to_parquet_fresh_file_is_accepted(notebook):
 # Rejection / rollback bookkeeping
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-9: rollback restores a CellStatus object that check() "
-                                       "mutated in place, so an edited cell becomes CLEAN")
 def test_rejected_rerun_of_edited_cell_stays_stale(notebook):
     s = notebook({"A": "x = 0", "B": "print(x)"})
     s.run("A")
@@ -213,8 +217,6 @@ def test_rejected_rerun_of_edited_cell_stays_stale(notebook):
     assert "B" in s.stale
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-10: the metadata sent with a rejection carries "
-                                       "stale_cells=[]; the frontend replaces its stale set with it")
 def test_rejection_metadata_reports_current_stale_cells(notebook):
     s = notebook({"A": "x = 0", "B": "print(x)", "N": "pass", "C": "x = x + 1"})
     s.run("A")
@@ -240,8 +242,6 @@ def test_uncopyable_variable_survives_unrelated_error(notebook):
 # Divergence from the paper's predicate definitions
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-12: NoWriteAfterRead only considers CLEAN earlier "
-                                       "cells; paper/Lean use every earlier cell's read set")
 def test_write_of_location_read_by_stale_earlier_cell_rejected(notebook):
     s = notebook({"A": "x = 1", "B": "print(x)", "C": "x = 2"})
     s.run("A")

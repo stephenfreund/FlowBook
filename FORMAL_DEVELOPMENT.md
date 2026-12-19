@@ -383,7 +383,7 @@ Validity predicates are implemented inline within `check()`, following the [Inst
 | main.tex                   | FORMAL_DEVELOPMENT.md | Code                                                              |
 | -------------------------- | --------------------- | ----------------------------------------------------------------- |
 | NoReadAndWrite(R, W, i)    | §3.2                  | `_check_no_read_and_write()` using typed `wlocs_conflict_rlocs()` |
-| WriteBeforeRead(R, W, i)   | §3.2                  | Not strictly enforced (would reject reading undefined variables)  |
+| WriteBeforeRead(R, W, i)   | §3.2                  | `_check_write_before_read()` (names: no exemption for names merely present in the store; only builtins, IPython history names and the ambient set) and `_uncovered_column_reads()` (column reads, via `NotebookState.frame_columns`); a `NameError` for a never-written name is reported as this violation by `_report_undefined_name()` in `flowbook_kernel.py` |
 | NoReadBeforeWrite(R, W, i) | §3.2                  | `_check_forward_contamination()` in `check()`                     |
 | NoWriteAfterRead(R, W, i)  | §3.2                  | `_check_backward_mutation_new()` in `check()`                     |
 | RecoverableMutation(W, i)  | §3.2                  | `_check_unrecoverable_mutation()` in `check()`                    |
@@ -393,8 +393,8 @@ Validity predicates are implemented inline within `check()`, following the [Inst
 | main.tex                   | FORMAL_DEVELOPMENT.md | Code                                                                                                                               |
 | -------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | ForwardStale(R, W, i, j)   | §3.3                  | `_compute_forward_staleness()` in `check()`, `_handle_deletions()` in `kernel/reproducibility_enforcer.py`                         |
-| BackwardStale(W, W', i, j) | §3.3                  | Computed via `NotebookState.last_writer_for()` in `_compute_backward_staleness()`, `handle_delete()` in `kernel/notebook_state.py` |
-| LastWriter(W, i, y)        | §1.4.2                | `NotebookState.last_writer_for(loc, cell_id)` in `kernel/notebook_state.py` — pure computation over W                              |
+| BackwardStale(W, W', i, j) | §3.3                  | `_last_writer_covering()` in `kernel/reproducibility_enforcer.py`, shared by `_compute_backward_staleness_syntactic()` (dropped writes), `_handle_deletions()` ([Inst-Delete], also used by MOVE) and `record_empty_execution()` |
+| LastWriter(W, i, y)        | §1.4.2                | `_last_writer_covering(loc, candidates)`: last cell whose W covers `loc` (`write_covers_write`, §8.4) |
 | Overwritten(W, i)          | §1.4.1                | Computed on-demand in staleness checks                                                                                             |
 
 ### 7.4 Transition Rules
@@ -407,7 +407,7 @@ The `check()` method implements [Inst-Run] exactly, with formal citations in com
 | Inst-Run          | §3.4 [Inst-Run]       | `check()` in `kernel/reproducibility_enforcer.py`             |
 | Inst-Insert       | §3.5 [Inst-Insert]    | `set_cell_order()` detecting new cells                        |
 | Inst-Delete       | §3.5 [Inst-Delete]    | `_handle_deletions()` in `kernel/reproducibility_enforcer.py` |
-| Inst-Move-Down/Up | §3.5 [Inst-Move-*]    | `_handle_moves()` in `kernel/reproducibility_enforcer.py`     |
+| Inst-Move-Down/Up | §3.5 [Inst-Move-*]    | `set_cell_order()`: moved cells = common cells outside an LCS of the old and new orders (`_lcs`); each is deleted (`_handle_deletions`) and re-inserted STALE with R = W = ∅ |
 
 **[Inst-Run] Implementation Structure:**
 
@@ -422,7 +422,7 @@ The `check()` method implements [Inst-Run] exactly, with formal citations in com
 | `T'ᵢ = CLEAN`              | STEP 4: `set_clean(cell_id)`                                                               |
 | ForwardStale loop (reads)  | STEP 5: `_compute_forward_staleness()` — `wlocs_conflict_rlocs(change_wlocs, R_j)`         |
 | ForwardStale loop (writes) | STEP 5: `_compute_forward_staleness()` — `wlocs_conflict_wlocs(change_wlocs, W_j)`         |
-| BackwardStale loop         | STEP 5: LastWriter via `NotebookState.last_writer_for()` (variable level — coverage check) |
+| BackwardStale loop         | STEP 5: dropped writes = tracked Wᵢ (old) minus tracked W'ᵢ; LastWriter via `_last_writer_covering()` |
 
 ### 7.5 Invariant and Checks
 
@@ -752,6 +752,21 @@ modes:
 
 ---
 
+### 9.4 Interactions Outside the Model
+
+How kernel events that the formal model does not name map onto it:
+
+| Event | Treatment | Code |
+| --- | --- | --- |
+| Execute with a source that differs from the last committed one, with no `cell_edited` | [Inst-Edit] first, then [Inst-Run] | `_do_execute_impl` (fingerprint check) |
+| Cell raises (or times out) | Store rolled back; cell STALE with `execution_error`; R, W keep the last committed run | `mark_execution_error()` |
+| `NameError` for a name no cell above writes | Reported as a WriteBeforeRead violation (paper Fig. 3.2) | `_report_undefined_name()` |
+| Empty, comment-only, state-free magic, `%diagnostic` | [Inst-Run] with R = W = ∅ (ForwardStale and BackwardStale for the dropped writes) | `record_empty_execution()` |
+| Code run without a cell id (console, debugger, inspector) | An anonymous cell above every cell, with no R, W or output: every executed cell whose R or W conflicts with its writes becomes STALE | `check_anonymous()` |
+| `continue_after_violation on` | A NoWriteBelowRead / unrecoverable-mutation violation is kept but the cell is STALE with `accepted_violation`, never CLEAN | `check()` STEP 4 |
+| Cell absent from the cell order | Recorded without predicate checks; stays STALE (logged) | `check()` |
+| Ambient names | Names present before the first execution (kernel startup, IPython names) or declared with `add_ambient`; the model's initial store | `add_ambient()`, first `check()` |
+
 ## 10. Staleness Computation
 
 Staleness is computed using checkpoint-based diffs and pure set operations on
@@ -775,7 +790,7 @@ W[i] : WriteLocSet    — locations that actually changed (Var, Col, Cols, Rows,
 NoReadAndWrite(R, W, i)    ≝  Wᵢ ▷ Rᵢ = ∅
 WriteBeforeRead(R, W, i)   ≝  ∀ r ∈ Rᵢ . r ∈ ambient ∨ ∃ j < i . Wⱼ ▷ {r} ≠ ∅
 NoReadBeforeWrite(R, W, i) ≝  W_{i+1..n} ▷ Rᵢ = ∅
-NoWriteAfterRead(R, W, i)  ≝  Wᵢ ▷ R_{1..i-1} = ∅  (clean cells only)
+NoWriteAfterRead(R, W, i)  ≝  Wᵢ ▷ R_{1..i-1} = ∅  (every earlier executed cell, clean or stale)
 
 ForwardStale(R, W, W', i, j) ≝  j > i ∧ (
     (Wᵢ ∪ W'ᵢ) ▷ Rⱼ ≠ ∅                   — write-read conflict
@@ -965,7 +980,7 @@ injection step:
 
 ```
 NoReadBeforeWrite(R, W, i) ≝  W_{i+1..n} ▷ Rᵢ = ∅
-NoWriteAfterRead(R, W, i)  ≝  Wᵢ ▷ R_{1..i-1} = ∅  (clean cells only)
+NoWriteAfterRead(R, W, i)  ≝  Wᵢ ▷ R_{1..i-1} = ∅  (every earlier executed cell, clean or stale)
 ForwardStale(R, W, W', i, j) ≝  j > i ∧ (
     (Wᵢ ∪ W'ᵢ) ▷ Rⱼ ≠ ∅  ∨  (Wᵢ ∪ W'ᵢ) ▷▷ Wⱼ ≠ ∅
 )

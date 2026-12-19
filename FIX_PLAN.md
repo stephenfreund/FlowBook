@@ -74,6 +74,28 @@ These are small, local changes in `reproducibility_enforcer.py` / `notebook_stat
 - `test_conformance_realkernel.py` and the paper-example suites stay green; tests deliberately updated per the
   ground rules are listed.
 
+**Status: done** (branch `audit-fixes`). Notes on what landed:
+- 1.4 is `write_covers_read` / `write_covers_write` in `locations.py`; a frame matches by `LocRef` name **or**
+  stable id (over-approximating a last writer only marks more cells stale).
+- 1.5: dropped writes are computed on the **tracked** part of `Wᵢ` only (Var/Col/structural/File). Diff-derived
+  locs depend on the incoming store (re-adding an existing column changes no `Cols(d)`), so their absence on a
+  rerun is not a dropped write.
+- 1.6: the ambient set is "names present before the first execution" (kernel startup, IPython names), captured by
+  the kernel and, without a kernel, from the first `check()`'s pre-checkpoint, plus `add_ambient()`. Column reads
+  are checked against `NotebookState.frame_columns` (the columns a `Var(x)` rebinding produced). A read written only
+  by a cell **below** is reported once, as NoReadBeforeWrite (Fig. 3.3), not also as WriteAboveRead.
+- 1.7: the moved set is a maximum-weight common subsequence complement, weighted to keep executed clean cells in
+  place (any common subsequence is a valid delete + insert decomposition). `_handle_moves` is gone.
+- 1.10/1.12/1.13 add two reason types, `execution_error` and `accepted_violation` (Python, TS, parity fixture).
+- 1.11: id-less executions run `check_anonymous()`.
+- AUDIT-22's soundness test passes after 1.7 (the order-sync work in 5.6 remains).
+- Existing tests updated on purpose (old rules): the move tests and four litmus cases (moved cell is now stale),
+  five forward-dependency / two `TestBackwardConflictFreshOnly` tests (NoWriteBelowRead now checks stale cells),
+  one continue-mode test (accepted cell is now STALE), two unit fixtures that read a never-written `y` (declared
+  ambient), two column tests that claimed a column assignment rebinds `df`, and one MCP shared-kernel test whose
+  second session read `x` with no writer in its own cell order.
+- The real-kernel harness now uses IPC transport: TCP port races under xdist hung a worker in a zmq send.
+
 ## Phase 2 — Checkpoint, diff and rollback fidelity
 
 | # | Issue | Change | Size |

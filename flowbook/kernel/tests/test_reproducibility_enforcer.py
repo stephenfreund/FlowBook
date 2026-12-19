@@ -2348,10 +2348,11 @@ class TestBackwardConflictFreshOnly:
         return namespace
 
     def test_backward_conflict_skips_stale_cells(self):
-        """Stale prior cell should be excluded from backward conflict check.
+        """A stale prior cell is NOT excluded from NoWriteBelowRead (AUDIT-12).
 
         Setup: Cell A reads x, then mark A stale. Cell B modifies x.
-        Expected: No violation because A is stale (BackConflict only checks fresh).
+        Expected: violation. The supplement (Def. 2.2) and Lean check every
+        earlier cell; an edited cell keeps its recorded reads.
         """
         # Cell A reads x
         self._save_pre_checkpoint("a", {"x": 1})
@@ -2366,7 +2367,7 @@ class TestBackwardConflictFreshOnly:
         # Mark A stale via NotebookState API (CODE_CHANGED simulates edit)
         self.sdc._notebook_state.handle_edit("a")
 
-        # Cell B modifies x — should NOT trigger violation because A is stale
+        # Cell B modifies x — a violation even though A is stale
         self._save_pre_checkpoint("b", {"x": 1})
         ns_b = self._make_namespace({"x": 999})
         result_b = self.sdc.check(
@@ -2376,7 +2377,7 @@ class TestBackwardConflictFreshOnly:
             tracking=make_tracking(reads=set(), writes={"x"}),
         )
 
-        assert not result_b.has_errors()
+        assert result_b.has_errors()
 
     def test_backward_conflict_still_fires_for_fresh_cells(self):
         """Fresh prior cell should still trigger backward conflict.
@@ -2448,9 +2449,9 @@ class TestBackwardConflictFreshOnly:
         )
 
         assert result_c.has_errors()
-        # Should report B as the affected cell (first fresh cell in doc order that reads x)
-        # A is skipped because it's stale
-        assert result_c.errors[0].causer_cell == "b"
+        # NoWriteBelowRead checks every earlier executed cell (AUDIT-12): the
+        # first reader in document order is A, stale or not.
+        assert result_c.errors[0].causer_cell == "a"
 
 
 class TestEditTriggeredStaleness:
@@ -4364,6 +4365,9 @@ class TestForwardStaleFormula:
 
         Formula: (Wᵢ ∪ W'ᵢ) ∩ (Rⱼ ∪ Wⱼ) = ∅ means j is NOT stale.
         """
+        # y is part of the initial store (no cell writes it): declare it ambient,
+        # or WriteAboveRead rejects the read (AUDIT-2).
+        self.sdc.add_ambient({"y"})
         # A writes x
         self._save_pre_checkpoint("a", {})
         ns_a = self._make_namespace({"x": 1})
@@ -4404,6 +4408,9 @@ class TestForwardStaleFormula:
 
         Wᵢ ∪ W'ᵢ means both old and new writes can trigger staleness.
         """
+        # y is part of the initial store (no cell writes it): declare it ambient,
+        # or WriteAboveRead rejects the read (AUDIT-2).
+        self.sdc.add_ambient({"y"})
         # A writes x
         self._save_pre_checkpoint("a", {})
         ns_a = self._make_namespace({"x": 1})
@@ -5300,8 +5307,10 @@ class TestUnrecoverableMutation:
         # Error still reported
         error_types = [e.error_type for e in result_b.errors]
         assert ErrorType.UNRECOVERABLE_MUTATION in error_types
-        # But cell stays clean (accepted)
-        assert self.sdc._notebook_state.is_clean("b")
+        # Accepted, but not rerun consistent: STALE with accepted_violation (AUDIT-24)
+        assert not self.sdc._notebook_state.is_clean("b")
+        assert any(r.type.value == "accepted_violation"
+                   for r in self.sdc._notebook_state.get_reasons("b"))
 
     def test_inplace_mutation_rejected_by_default(self):
         """Without continue_on_violation, cell is marked stale."""

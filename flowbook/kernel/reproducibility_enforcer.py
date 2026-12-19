@@ -273,8 +273,10 @@ from flowbook.kernel.change_detector import (
     compute_cell_write_locs,
 )
 from flowbook.kernel.locations import (
-    WriteLoc, WriteLocType, WriteLocSet, ReadLocSet,
+    WriteLoc, WriteLocType, WriteLocSet, ReadLocSet, ReadLocType,
+    write_conflicts_read,
     wlocs_conflict_rlocs, wlocs_conflict_wlocs,
+    write_covers_read, write_covers_write,
     tracking_to_readlocset, tracking_to_writelocset,
     readlocset_to_list, writelocset_to_list,
 )
@@ -525,6 +527,42 @@ def _expand_var_set_dict_with_aliases(
 
 
 
+def _lcs(a: List[str], b: List[str], weight=None) -> Set[str]:
+    """Elements of a maximum-weight common subsequence of ``a`` and ``b``
+    (distinct ids; ``weight(id)`` defaults to 1). Any common subsequence gives
+    a valid MOVE = DELETE + INSERT decomposition; weighting lets the caller
+    prefer keeping executed clean cells in place. O(len(a)·len(b))."""
+    if a == b:
+        return set(a)
+    wt = weight or (lambda _c: 1)
+    n, m = len(a), len(b)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            best = max(dp[i + 1][j], dp[i][j + 1])
+            if a[i] == b[j]:
+                best = max(best, dp[i + 1][j + 1] + wt(a[i]))
+            dp[i][j] = best
+    out: Set[str] = set()
+    i = j = 0
+    while i < n and j < m:
+        if a[i] == b[j] and dp[i][j] == dp[i + 1][j + 1] + wt(a[i]):
+            out.add(a[i]); i += 1; j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+_IPYTHON_HISTORY_RE = re.compile(r"^(_+|_i+|_i\d+|_\d+|_ih|_oh|_dh|In|Out)$")
+
+
+def _is_ipython_history_name(name: str) -> bool:
+    """IPython's output/input history names (``_``, ``__``, ``_i3``, ``_5``, ``Out``)."""
+    return bool(_IPYTHON_HISTORY_RE.match(name))
+
+
 class ReproducibilityEnforcer:
     """
     Enforces Reproducibility.
@@ -553,6 +591,30 @@ class ReproducibilityEnforcer:
         # Stable object identity map for DataFrame location qualifiers.
         # Maps Python id() → stable int via weakref. See loc_ids.py.
         self._stable_map = StableIdMap()
+        # Live user namespace, if the kernel provides one (set_namespace). Used
+        # only to resolve frame identities in last-writer searches outside
+        # check() (e.g. [Inst-Delete]); None in unit tests.
+        self._namespace_hint: Optional[dict] = None
+        # Ambient names: present before any cell ran (kernel startup, IPython
+        # builtins, %flowbook_ambient). WriteAboveRead exempts exactly these,
+        # not "whatever is in the namespace now" (AUDIT-2).
+        self._ambient: Set[str] = set()
+        # The initial store is whatever exists before the first execution: if
+        # no one has captured it yet, check() takes it from its pre-checkpoint.
+        self._ambient_initialized: bool = False
+
+    def add_ambient(self, names) -> None:
+        """Declare names that exist without any cell writing them."""
+        self._ambient |= set(names)
+        self._ambient_initialized = True
+
+    @property
+    def ambient(self) -> Set[str]:
+        return set(self._ambient)
+
+    def set_namespace(self, namespace: Optional[dict]) -> None:
+        """Give the enforcer the live user namespace (see _namespace_hint)."""
+        self._namespace_hint = namespace
 
     @property
     def cell_order(self) -> List[str]:
@@ -588,11 +650,25 @@ class ReproducibilityEnforcer:
                 all_warnings.extend(warnings)
                 # Note: NotebookState cleanup (tracking_data, etc.) happens in set_cell_order below
 
-            # Handle moves (§2.6)
+            # Handle moves (§2.6): MOVE = DELETE then INSERT (paper §3.5,
+            # supplement, Lean). Delete the moved cells from the old order
+            # (ForwardStale/BackwardStale with their write sets), then insert
+            # them as fresh STALE cells with R = W = ∅.
             if delta.moved:
-                newly_stale, warnings = self._handle_moves(delta.moved, old_order)
-                all_newly_stale.extend(newly_stale)
+                moved_ids = [m.cell_id for m in delta.moved]
+                order_for_delete = [c for c in old_order if c not in set(delta.deleted)]
+                newly_stale, warnings = self._handle_deletions(moved_ids, order_for_delete, verb="moved")
+                all_newly_stale.extend(c for c in newly_stale if c not in moved_ids)
                 all_warnings.extend(warnings)
+                for cid in moved_ids:
+                    was_clean = self._notebook_state.is_clean(cid)
+                    self._notebook_state.remove_cell_state(cid)
+                    self._notebook_state.reads[cid] = frozenset()
+                    self._notebook_state.writes[cid] = frozenset()
+                    self._notebook_state.set_stale(cid, {Reason(ReasonType.ORDER_CHANGED)})
+                    if was_clean:
+                        all_newly_stale.append(cid)
+                    log(f"[Inst-Move] Cell {cid}: deleted and re-inserted as STALE")
 
             # INSERT (§2.5): no action needed (new cells have no records)
 
@@ -633,22 +709,27 @@ class ReproducibilityEnforcer:
         old_positions = {c: i for i, c in enumerate(old_order)}
         new_positions = {c: i for i, c in enumerate(new_order)}
 
-        # Find moved cells: cells in both orders whose relative position changed
-        # We use a stable algorithm: for each cell, check if its position changed
-        # relative to cells that were adjacent to it
-        moved: List[MovedCell] = []
-        common_cells = old_set & new_set
-
-        for cell_id in common_cells:
-            old_pos = old_positions[cell_id]
-            new_pos = new_positions[cell_id]
-            if old_pos != new_pos:
-                moved.append(MovedCell(cell_id=cell_id, old_position=old_pos, new_position=new_pos))
+        # Moved cells: the common cells outside a longest common subsequence
+        # of the two orders. Cells that merely shift because of inserts or
+        # deletes keep their relative order and are not moved; a cell dragged
+        # past others is (AUDIT-1: MOVE = DELETE then INSERT).
+        old_common = [c for c in old_order if c in new_set]
+        new_common = [c for c in new_order if c in old_set]
+        # Prefer keeping executed clean cells in place (cheapest valid
+        # decomposition: a moved cell becomes stale).
+        state = self._notebook_state
+        kept = _lcs(old_common, new_common, weight=lambda c: (
+            1 + (1000 if state.has_record(c) and state.is_clean(c) else
+                 10 if state.has_record(c) else 0)))
+        moved: List[MovedCell] = [
+            MovedCell(cell_id=c, old_position=old_positions[c], new_position=new_positions[c])
+            for c in new_common if c not in kept
+        ]
 
         return OrderDelta(deleted=deleted, inserted=inserted, moved=moved)
 
     def _handle_deletions(
-        self, deleted_cells: List[str], old_order: List[str]
+        self, deleted_cells: List[str], old_order: List[str], verb: str = "deleted"
     ) -> tuple:
         """Handle DELETE transitions — Inst-Delete rule.
 
@@ -717,8 +798,8 @@ class ReproducibilityEnforcer:
                         alpha_other = self._cell_id_to_alpha(cell_id)
                         all_locs = sorted({w.display_name() for w in read_conflicting | write_conflicting})
                         warning = (
-                            f"Cell @{alpha_other} marked stale: "
-                            f"deleted cell @{alpha_deleted} wrote {all_locs}"
+                            f"Cell {alpha_other} marked stale: "
+                            f"{verb} cell {alpha_deleted} wrote {all_locs}"
                         )
                         warnings.append(warning)
                         log(f"[DELETE-FWD] {warning}")
@@ -731,222 +812,53 @@ class ReproducibilityEnforcer:
                     if cell_id not in deleted_set
                     and self._notebook_state.is_clean(cell_id)
                 }
-                # BackwardStale iterates over variable names from the typed WriteLocs
-                seen_vars: Set[str] = set()
-                for wloc in deleted_wlocs:
-                    var_name = wloc.var_name()
-                    if var_name in seen_vars:
-                        continue
-                    seen_vars.add(var_name)
-                    # Find last writer of var_name among cells before i
-                    last_j = None
-                    for cell_id in old_order[:my_position]:
-                        if cell_id in deleted_set:
-                            continue
-                        cell_writes = self._notebook_state.writes.get(cell_id, frozenset())
-                        if any(w.var_name() == var_name for w in cell_writes):
-                            last_j = cell_id  # Keep scanning; last one wins
-
+                # LastWriter per location, with covering (a Var(df) write
+                # produces df['c']); see _last_writer_covering.
+                candidates = [c for c in old_order[:my_position] if c not in deleted_set]
+                for wloc in sorted(deleted_wlocs, key=lambda w: w.display_name()):
+                    last_j = self._last_writer_covering(wloc, candidates, self._namespace_hint)
                     if last_j is not None and last_j in originally_clean:
                         if last_j not in newly_stale:
                             newly_stale.append(last_j)
                         bwd_marked += 1
                         self._notebook_state.add_reason(
                             last_j,
-                            Reason(ReasonType.BACKWARD_STALE, loc=var_name, cell_id=deleted_id)
+                            Reason(ReasonType.BACKWARD_STALE, loc=wloc.display_name(), cell_id=deleted_id)
                         )
                         alpha_deleted = self._cell_id_to_alpha(deleted_id)
                         alpha_last = self._cell_id_to_alpha(last_j)
                         warning = (
-                            f"Cell @{alpha_last} marked stale (backward): "
-                            f"was last writer of '{var_name}' before deleted cell @{alpha_deleted}"
+                            f"Cell {alpha_last} marked stale (backward): "
+                            f"was last writer of '{wloc.display_name()}' before {verb} cell {alpha_deleted}"
                         )
-                        warnings.append(warning)
+                        if warning not in warnings:
+                            warnings.append(warning)
                         log(f"[DELETE-BWD] {warning}")
 
                 log(f"[Inst-Delete] Cell {deleted_id}: ForwardStale marked {fwd_marked}, BackwardStale marked {bwd_marked} cells stale")
 
             return (newly_stale, warnings)
 
-    def _handle_moves(
-        self, moved_cells: List[MovedCell], old_order: List[str]
-    ) -> tuple:
-        """Handle MOVE transitions — Inst-Move-Down/Up rules.
+    def _last_writer_covering(
+        self, loc: WriteLoc, candidates: List[str], namespace: Optional[dict] = None
+    ) -> Optional[str]:
+        """LastWriter for one location: the last cell in ``candidates`` (document
+        order) whose recorded writes cover ``loc`` (``write_covers_write``: ▷▷, or a
+        Var(x) write of the frame that ``loc`` is part of). Shared by [Inst-Delete]
+        and the dropped-write case of [Inst-Run] BackwardStale, so they cannot drift
+        apart (AUDIT-3)."""
+        def loc_id_of_var(name):
+            if namespace is None:
+                return None
+            obj = _ns_get(namespace, name)
+            return None if obj is None else self._stable_map.lookup(obj)
 
-        Formal ref: main.tex §3.5 [Inst-Move-Down], [Inst-Move-Up],
-                    FORMAL_DEVELOPMENT.md §3.5
-
-        Move is the composition of Inst-Delete followed by Inst-Insert.
-
-        Move forward (p < q):
-            - Crossed cells that read moved cell's writes → stale (lost dependency)
-            - Moved cell that reads from crossed cells' writes → stale (gains input)
-
-        Move backward (q < p):
-            - Moved cell that reads from crossed cells' writes → stale (forward contamination)
-            - Crossed cells that read moved cell's writes → stale (gains input)
-
-        IMPORTANT: "Crossed" means cells whose relative order to the moved cell
-        actually changed. If all cells shift together (e.g., due to insertion),
-        they don't cross each other.
-
-        Args:
-            moved_cells: List of MovedCell records
-            old_order: Cell order before moves
-
-        Returns:
-            Tuple of (newly_stale cell IDs, warnings)
-        """
-        from flowbook.util.output import log, timer
-
-        with timer(key="order:Inst-Move", message=f"[Inst-Move] Handling {len(moved_cells)} moves"):
-            newly_stale: List[str] = []
-            warnings: List[str] = []
-            new_order = self._cell_order
-
-            # Build position maps
-            old_positions = {c: i for i, c in enumerate(old_order)}
-            new_positions = {c: i for i, c in enumerate(new_order)}
-
-            for move in moved_cells:
-                cell_id = move.cell_id
-
-                # Use typed ReadLocSet/WriteLocSet from notebook_state
-                cell_rlocs = self._notebook_state.reads.get(cell_id, frozenset())
-                cell_wlocs = self._notebook_state.writes.get(cell_id, frozenset())
-                if not cell_rlocs and not cell_wlocs:
-                    continue  # No execution record, nothing to check
-
-                old_pos = move.old_position
-                new_pos = move.new_position
-                is_forward = new_pos > old_pos
-
-                # Determine truly crossed cells: cells whose relative order to cell_id changed
-                # A cell is "crossed" if:
-                #   - It was AFTER cell_id in old order but is now BEFORE in new order, OR
-                #   - It was BEFORE cell_id in old order but is now AFTER in new order
-                crossed_ids = []
-                for other_id in self._cell_order:
-                    if other_id == cell_id:
-                        continue
-                    if other_id not in old_positions or other_id not in new_positions:
-                        continue  # Cell was deleted or inserted, not moved
-
-                    other_old_pos = old_positions[other_id]
-                    other_new_pos = new_positions[other_id]
-
-                    # Check if relative order flipped
-                    was_after = other_old_pos > old_pos
-                    is_after = other_new_pos > new_pos
-
-                    if was_after != is_after:
-                        crossed_ids.append(other_id)
-
-                # Count cells marked stale for this move
-                cells_marked = 0
-
-                for other_id in crossed_ids:
-                    other_rlocs = self._notebook_state.reads.get(other_id, frozenset())
-                    other_wlocs = self._notebook_state.writes.get(other_id, frozenset())
-                    if not other_rlocs and not other_wlocs:
-                        continue
-
-                    # Determine direction of crossing for this specific pair
-                    other_old_pos = old_positions[other_id]
-                    was_after = other_old_pos > old_pos
-
-                    if was_after:
-                        # other_id was after cell_id, now before: cell_id moved forward past other_id
-                        # (Ex1) Crossed cells that read moved cell's writes → stale
-                        # cell_wlocs ▷ other_rlocs
-                        overlap1 = wlocs_conflict_rlocs(cell_wlocs, other_rlocs)
-                        if overlap1 and self._notebook_state.is_clean(other_id):
-                            newly_stale.append(other_id)
-                            cells_marked += 1
-                            self._notebook_state.add_reason(
-                                other_id, Reason(ReasonType.ORDER_CHANGED)
-                            )
-                            alpha_moved = self._cell_id_to_alpha(cell_id)
-                            alpha_other = self._cell_id_to_alpha(other_id)
-                            locs = sorted({w.display_name() for w in overlap1})
-                            warning = (
-                                f"Cell @{alpha_other} marked stale: "
-                                f"cell @{alpha_moved} moved forward past it, "
-                                f"lost dependency on {locs}"
-                            )
-                            warnings.append(warning)
-                            log(f"[MOVE] {warning}")
-
-                        # (Ex2) Moved cell reads from crossed cells' writes → stale
-                        # other_wlocs ▷ cell_rlocs
-                        overlap2 = wlocs_conflict_rlocs(other_wlocs, cell_rlocs)
-                        if overlap2 and self._notebook_state.is_clean(cell_id):
-                            newly_stale.append(cell_id)
-                            cells_marked += 1
-                            self._notebook_state.add_reason(
-                                cell_id, Reason(ReasonType.ORDER_CHANGED)
-                            )
-                            alpha_moved = self._cell_id_to_alpha(cell_id)
-                            alpha_other = self._cell_id_to_alpha(other_id)
-                            locs = sorted({w.display_name() for w in overlap2})
-                            warning = (
-                                f"Cell @{alpha_moved} marked stale: "
-                                f"moved forward past @{alpha_other}, "
-                                f"now reads {locs} from it"
-                            )
-                            warnings.append(warning)
-                            log(f"[MOVE] {warning}")
-
-                    else:
-                        # other_id was before cell_id, now after: cell_id moved backward past other_id
-                        # (Ex3) Moved cell reads from crossed cells' writes → stale
-                        # other_wlocs ▷ cell_rlocs
-                        overlap3 = wlocs_conflict_rlocs(other_wlocs, cell_rlocs)
-                        if overlap3 and self._notebook_state.is_clean(cell_id):
-                            newly_stale.append(cell_id)
-                            cells_marked += 1
-                            for wloc in overlap3:
-                                self._notebook_state.add_reason(
-                                    cell_id,
-                                    Reason(ReasonType.NO_READ_BEFORE_WRITE, loc=wloc.display_name(), cell_id=other_id)
-                                )
-                            alpha_moved = self._cell_id_to_alpha(cell_id)
-                            alpha_other = self._cell_id_to_alpha(other_id)
-                            locs = sorted({w.display_name() for w in overlap3})
-                            warning = (
-                                f"Cell @{alpha_moved} marked stale: "
-                                f"moved backward before @{alpha_other}, "
-                                f"forward contamination on {locs}"
-                            )
-                            warnings.append(warning)
-                            log(f"[MOVE] {warning}")
-
-                        # (Ex4) Crossed cells that read moved cell's writes → stale
-                        # cell_wlocs ▷ other_rlocs
-                        overlap4 = wlocs_conflict_rlocs(cell_wlocs, other_rlocs)
-                        if overlap4 and self._notebook_state.is_clean(other_id):
-                            newly_stale.append(other_id)
-                            cells_marked += 1
-                            for wloc in overlap4:
-                                self._notebook_state.add_reason(
-                                    other_id,
-                                    Reason(ReasonType.FORWARD_STALE, loc=wloc.display_name(), cell_id=cell_id)
-                                )
-                            alpha_moved = self._cell_id_to_alpha(cell_id)
-                            alpha_other = self._cell_id_to_alpha(other_id)
-                            locs = sorted({w.display_name() for w in overlap4})
-                            warning = (
-                                f"Cell @{alpha_other} marked stale: "
-                                f"cell @{alpha_moved} moved backward before it, "
-                                f"gains input from {locs}"
-                            )
-                            warnings.append(warning)
-                            log(f"[MOVE] {warning}")
-
-                direction = "Down" if is_forward else "Up"
-                log(f"[Inst-Move-{direction}] Cell {cell_id}: crossed {len(crossed_ids)} cells, {cells_marked} marked stale")
-
-            return (newly_stale, warnings)
+        last_j = None
+        for cell_id in candidates:
+            cell_w = self._notebook_state.writes.get(cell_id, frozenset())
+            if any(write_covers_write(w, loc, loc_id_of_var) for w in cell_w):
+                last_j = cell_id  # keep scanning; last one wins
+        return last_j
 
     def _cell_id_to_alpha(self, cell_id: str) -> str:
         """Convert cell ID to @A notation using cell_order position."""
@@ -1018,6 +930,16 @@ class ReproducibilityEnforcer:
         # Clear it so error paths that return before STEP 3 (e.g. truncation)
         # don't cause rollback_last_check() to restore the PREVIOUS cell's state.
         self._pending_snapshot = None
+
+        if not self._ambient_initialized:
+            # Initial store = the namespace before the first execution.
+            pre_ns = getattr(pre_checkpoint, "user_ns", None)
+            if pre_ns is None and isinstance(pre_checkpoint, dict):
+                pre_ns = pre_checkpoint
+            try:
+                self.add_ambient(list(pre_ns.keys()) if pre_ns is not None else [])
+            except Exception:
+                self._ambient_initialized = True
 
         self.seq_counter += 1
         my_position = self._get_position(cell_id)
@@ -1099,6 +1021,16 @@ class ReproducibilityEnforcer:
         # df["x"] before, df["z"] now). Captured before record_execution
         # overwrites the stored set at STEP 3.
         W_i_old_locs: WriteLocSet = self._notebook_state.writes.get(cell_id, frozenset())
+        # The tracking-derived part of the previous Wᵢ (Var/Col/structural/File
+        # writes the code performed). Dropped writes are computed on this part
+        # only: diff-derived locs depend on the incoming store (adding a column
+        # that already exists changes no Cols(d)), so their absence on a rerun is
+        # not a dropped write.
+        _old_tracking = self._notebook_state.get_tracking(cell_id)
+        W_i_old_tracked: WriteLocSet = (
+            tracking_to_writelocset(_old_tracking, namespace, self._stable_map)
+            if _old_tracking is not None else frozenset()
+        )
 
         # Compute diff to get actual changes
         with timer(key="check:compute_diff", message=f"[Inst-Run] Computing diff for {cell_id}"):
@@ -1210,7 +1142,10 @@ class ReproducibilityEnforcer:
         structural_warnings = list(current_diff.warnings) if current_diff.warnings else []
 
         if my_position < 0:
-            # Cell not in order - store state and return early
+            # Cell not in order - store state and return early. No predicate
+            # can be checked without a position; the cell stays STALE.
+            log(f"[Inst-Run] {cell_id}: not in the cell order; recorded without "
+                f"predicate checks (stays stale until the order includes it)")
             structural_read_values = {}
             if namespace is not None and tracking.structural_reads:
                 structural_read_values = capture_structural_read_values(namespace, tracking.structural_reads)
@@ -1264,7 +1199,7 @@ class ReproducibilityEnforcer:
 
         # NoWriteAfterRead(R', W', i) ≝ Wᵢ ∩ R_{1..i-1} = ∅
         # Ref: FORMAL_DEVELOPMENT.md §3.2, line 179
-        # (Backward mutation check - only against CLEAN cells)
+        # (Backward mutation check - against every earlier executed cell)
         backward_error = None
         with timer(key="check:NoWriteAfterRead", message=f"[Inst-Run] NoWriteAfterRead check for {cell_id}"):
             backward_error = self._check_backward_mutation_new(
@@ -1377,12 +1312,17 @@ class ReproducibilityEnforcer:
         # Backward-only errors can be accepted; other errors always cause staleness
         has_staleness_causing_errors = len(other_errors) > 0 or (len(backward_only_errors) > 0 and not continue_on_violation)
 
-        if not has_staleness_causing_errors:
+        if not has_staleness_causing_errors and backward_only_errors:
+            # Accepted via continue_on_violation: the run is kept, but the cell
+            # is not rerun consistent, so it must not be reported CLEAN (AUDIT-24).
+            self._notebook_state.set_stale(cell_id, {
+                Reason(ReasonType.ACCEPTED_VIOLATION, loc=loc, cell_id=err.causer_cell)
+                for err in backward_only_errors for loc in (err.locations or [None])
+            })
+            log(f"[Inst-Run] {cell_id}: T'=STALE (violations accepted via continue_on_violation)")
+        elif not has_staleness_causing_errors:
             self._notebook_state.set_clean(cell_id)
-            if len(backward_only_errors) > 0:
-                log(f"[Inst-Run] {cell_id}: T'=CLEAN (backward errors accepted via continue_on_violation)")
-            else:
-                log(f"[Inst-Run] {cell_id}: T'=CLEAN")
+            log(f"[Inst-Run] {cell_id}: T'=CLEAN")
         else:
             # Build error-based staleness reasons (replaces any prior staleness reasons)
             error_reasons: Set[Reason] = set()
@@ -1433,7 +1373,7 @@ class ReproducibilityEnforcer:
             with timer(key="check:BackwardStale", message=f"[Inst-Run] BackwardStale computation for {cell_id}"):
                 backward_stale = self._compute_backward_staleness(
                     namespace, tracking, typed_changes, cell_id, my_position,
-                    old_write_locs=W_i_old_locs,
+                    old_write_locs=W_i_old_tracked,
                 )
             if backward_stale:
                 log(f"[Inst-Run] {cell_id}: BackwardStale marked {len(backward_stale)} cells")
@@ -1594,25 +1534,12 @@ class ReproducibilityEnforcer:
             if not self._notebook_state.has_record(later_cell_id):
                 continue
 
-            # Prefer diff-based writes for column-level precision (tracking
-            # may say Var(df) where the diff says Col(df, qty)). Module
-            # bindings are never in a checkpoint diff, so their tracking-only
-            # Var locs are added back: otherwise a cell placed above the
-            # import cell could use the module unnoticed.
-            W_stored = self._notebook_state.writes.get(later_cell_id, frozenset())
-            later_changes = self._notebook_state.get_typed_changes(later_cell_id)
-            if later_changes:
-                W_later = changes_to_write_locs(later_changes, namespace, self._stable_map)
-                if namespace is not None:
-                    module_locs = {
-                        w for w in W_stored
-                        if w.type == WriteLocType.VAR
-                        and isinstance(_ns_get(namespace, w.name), types.ModuleType)
-                    }
-                    if module_locs:
-                        W_later = frozenset(W_later | module_locs)
-            else:
-                W_later = W_stored
+            # W_j as recorded (tracking ∪ recoverable diff locs, see
+            # NotebookState.record_execution) unioned with the diff-derived
+            # locs of its last run. Never the diff alone: a rerun that left
+            # a value unchanged has an empty diff, yet the cell still writes
+            # the location (AUDIT-5).
+            W_later = self._writes_of(later_cell_id, namespace)
 
             if not W_later:
                 continue
@@ -1635,22 +1562,15 @@ class ReproducibilityEnforcer:
         return None
 
     def _writes_of(self, cell_id: str, namespace: Optional[dict]) -> frozenset:
-        """A cell's write locations as NoReadBeforeWrite derives them: diff-based typed
-        changes when available (column precision), plus module bindings, else tracking."""
+        """W_j for the ordering predicates: the stored write set unioned with the
+        diff-derived locs of the cell's last run (column precision for in-place
+        changes). The stored set already carries tracking writes and module
+        bindings, so a rerun with an empty diff still writes what it writes."""
         W_stored = self._notebook_state.writes.get(cell_id, frozenset())
         changes = self._notebook_state.get_typed_changes(cell_id)
         if not changes:
             return W_stored
-        W = changes_to_write_locs(changes, namespace, self._stable_map)
-        if namespace is not None:
-            module_locs = {
-                w for w in W_stored
-                if w.type == WriteLocType.VAR
-                and isinstance(_ns_get(namespace, w.name), types.ModuleType)
-            }
-            if module_locs:
-                W = frozenset(W | module_locs)
-        return W
+        return frozenset(W_stored | changes_to_write_locs(changes, namespace, self._stable_map))
 
     def _stale_writer_of(self, reads, my_position: int, stale_derived: set, namespace: Optional[dict]):
         """For a read set, the first (nearest-above) writer that is stale-derived and is the
@@ -1742,7 +1662,10 @@ class ReproducibilityEnforcer:
         Formal ref: NoWriteAfterRead(R, W, i) ≝ Wᵢ ∩ R_{1..i-1} = ∅
         FORMAL_DEVELOPMENT.md §3.2, line 179
 
-        Only checks against CLEAN cells per [Inst-Run] semantics.
+        Checks every earlier executed cell, clean or stale: R_{1..i-1} in the
+        supplement (Def. 2.2) and Lean ranges over all cells. A stale reader
+        still holds its recorded R (edits preserve R and W), and letting i
+        overwrite what it read would leave it unable to rerun (AUDIT-12).
 
         Wᵢ is the canonical write set (tracking ∪ diff): tracked writes are
         checked even when the diff is empty — an idempotent column rewrite,
@@ -1770,16 +1693,14 @@ class ReproducibilityEnforcer:
             all_prior_var_reads: Set[str] = set()
             for prior_cell_id in self._cell_order[:my_position]:
                 prior_tracking = self._notebook_state.get_tracking(prior_cell_id)
-                if prior_tracking and self._notebook_state.is_clean(prior_cell_id):
+                if prior_tracking:
                     all_prior_var_reads.update(prior_tracking.reads_before_writes)
             if not (candidate_names & all_prior_var_reads):
                 return None
 
-        # Check each prior CLEAN cell
+        # Check each prior executed cell
         for prior_cell_id in self._cell_order[:my_position]:
             if not self._notebook_state.has_record(prior_cell_id):
-                continue
-            if not self._notebook_state.is_clean(prior_cell_id):
                 continue
 
             R_prior = self._notebook_state.reads.get(prior_cell_id, frozenset())
@@ -1827,19 +1748,16 @@ class ReproducibilityEnforcer:
         """
         Check WriteBeforeRead predicate: Rᵢ ⊆ W_{1..i-1}
 
-        All reads should come from writes by earlier cells.
-        Excludes:
-        - Builtins (print, len, range, etc.)
-        - "Ambient" variables (exist in namespace but not written by any cell)
-        Module bindings created by import statements are ordinary locations
-        (see tracking.imports_tracked); a use before the importing cell in
-        notebook order is caught by NoReadBeforeWrite, and a use with no
-        importing cell at all falls under the ambient exclusion here.
-
-        The "ambient" exclusion handles practical cases where notebooks start
-        with pre-existing data (loaded datasets, injected variables, etc.)
-        that wasn't written by earlier cells. The formal model assumes an
-        empty starting namespace, but real notebooks often have initial state.
+        All reads must come from writes by earlier cells. Exempt only:
+        - builtins (print, len, range, ...) and IPython history names;
+        - the ambient set: names present before any cell ran (kernel startup,
+          IPython's In/Out/get_ipython, startup files) or declared with
+          ``add_ambient`` / ``%flowbook_ambient``.
+        A name that is merely present in the store is NOT exempt: an edited,
+        deleted or moved cell can leave a value no top-to-bottom run would
+        produce (AUDIT-2). Module bindings created by import statements are
+        ordinary locations (a use above the importing cell is caught here or by
+        NoReadBeforeWrite).
 
         Formal ref: main.tex §3.2, FORMAL_DEVELOPMENT.md §3.2, line 177
         """
@@ -1850,33 +1768,31 @@ class ReproducibilityEnforcer:
         if not R_i:
             return None
 
-        # Handle case where user_ns is a checkpoint (in tests)
-        if hasattr(user_ns, 'namespace'):
-            ns_dict = user_ns.namespace
-        elif isinstance(user_ns, dict):
-            ns_dict = user_ns
-        else:
-            # Can't check WriteBeforeRead without a proper namespace
-            return None
-
         # Compute W_{1..i-1} (what earlier cells wrote)
         all_writes_before = _writes_in_range(
             self._notebook_state, self._cell_order, 0, cell_position - 1
         )
 
-        # Find reads not covered by earlier writes
-        missing = R_i - all_writes_before
-
-        # Flag variables that are NOT in the namespace (would cause NameError)
-        # This is the WriteBeforeRead violation: reading something that doesn't exist
+        # Reads not covered by an earlier cell's write. A name that merely
+        # exists in the store (left by an edited, deleted or moved cell) is not
+        # covered: a top-to-bottom run would raise NameError there (AUDIT-2).
+        # Exempt: builtins, the ambient set, IPython history names.
+        # A read written only by a cell BELOW is reported once, as
+        # NoReadBeforeWrite (paper Fig. 3.3), not also here.
+        writes_after = _writes_in_range(
+            self._notebook_state, self._cell_order, cell_position + 1, len(self._cell_order) - 1
+        )
         user_missing: Set[str] = set()
-        for var in missing:
-            # Skip builtins (print, len, range, etc.)
-            if hasattr(builtins, var):
+        for var in R_i - all_writes_before - writes_after:
+            if hasattr(builtins, var) or var in self._ambient or _is_ipython_history_name(var):
                 continue
-            # Flag if variable is NOT in namespace - this is an undefined read
-            if var not in ns_dict:
-                user_missing.add(var)
+            user_missing.add(var)
+
+        # Column reads: the nearest write above that produces Col(d, c). A
+        # Var(x) rebinding of d produces exactly the columns d had when that
+        # cell finished (NotebookState.frame_columns); if c was not among them
+        # and no cell in between writes it, c exists only because of history.
+        user_missing |= self._uncovered_column_reads(tracking, cell_position, user_ns)
 
         if user_missing:
             cell_alpha = self._cell_id_to_alpha(cell_id)
@@ -1889,6 +1805,43 @@ class ReproducibilityEnforcer:
                 message=message,
             )
         return None
+
+    def _uncovered_column_reads(self, tracking: TrackingData, cell_position: int, namespace) -> Set[str]:
+        """Column reads of cell i with no producing write above i (see
+        _check_write_before_read). Unknown provenance counts as covered."""
+        rlocs = tracking_to_readlocset(tracking, namespace, self._stable_map)
+        col_reads = [r for r in rlocs if r.type == ReadLocType.COLUMN]
+        if not col_reads:
+            return set()
+
+        def loc_id_of_var(name):
+            if namespace is None:
+                return None
+            obj = _ns_get(namespace, name)
+            return None if obj is None else self._stable_map.lookup(obj)
+
+        missing: Set[str] = set()
+        above = self._cell_order[:max(cell_position, 0)]
+        below = self._cell_order[cell_position + 1:]
+        for r in col_reads:
+            if any(write_conflicts_read(w, r) for j in below for w in self._writes_of(j, namespace)):
+                continue  # reported as NoReadBeforeWrite
+            for j in reversed(above):
+                W_j = self._notebook_state.writes.get(j)
+                if not W_j:
+                    continue
+                if any(write_conflicts_read(w, r) for w in W_j):
+                    break  # Col(d, c) / Cols(d) written explicitly
+                binders = [w for w in W_j if w.type == WriteLocType.VAR
+                           and write_covers_read(w, r, loc_id_of_var)]
+                if not binders:
+                    continue
+                known = self._notebook_state.frame_columns.get(j, {})
+                cols = [known[w.name] for w in binders if w.name in known]
+                if cols and not any(r.name in c for c in cols):
+                    missing.add(r.display_name())
+                break
+        return missing
 
     def _check_no_read_and_write(
         self,
@@ -2166,15 +2119,11 @@ class ReproducibilityEnforcer:
         # the last prior writer whose write set ▷▷-conflicts with that exact
         # loc — wrote df["x"] before, df["z"] now is no longer invisible.
         if old_write_locs:
-            dropped_locs = frozenset(old_write_locs) - change_wlocs
+            new_tracked = tracking_to_writelocset(tracking, namespace, self._stable_map)
+            dropped_locs = frozenset(old_write_locs) - new_tracked - change_wlocs
+            candidates = [c for c in self._cell_order[:my_position] if c != just_executed]
             for dropped in sorted(dropped_locs, key=lambda w: w.display_name()):
-                last_j = None
-                for cell_id in self._cell_order[:my_position]:
-                    if cell_id == just_executed:
-                        continue
-                    cell_w = self._notebook_state.writes.get(cell_id, frozenset())
-                    if wlocs_conflict_wlocs(frozenset({dropped}), cell_w):
-                        last_j = cell_id  # keep scanning; last one wins
+                last_j = self._last_writer_covering(dropped, candidates, namespace)
                 if last_j is not None and self._notebook_state.is_clean(last_j):
                     self._notebook_state.add_reason(
                         last_j,
@@ -2184,6 +2133,68 @@ class ReproducibilityEnforcer:
                         newly_stale.append(last_j)
 
         return newly_stale
+
+    def check_anonymous(self, pre_checkpoint, namespace: dict, tracking: TrackingData) -> List[str]:
+        """Code run without a cell id (console, debugger, variable inspector).
+
+        Modeled as an anonymous cell above every cell that records no R or W
+        and has no output of its own (AUDIT-6): every executed cell whose reads
+        or writes conflict with what it wrote (tracking ∪ diff) becomes STALE,
+        so whatever it changed is restored by rerunning those cells. Read-only
+        evaluations write nothing and cost nothing. Returns the stale cells."""
+        from flowbook.util.output import log
+        from flowbook.kernel_support.deepcopy import clear_container_cache
+
+        try:
+            _diff, typed_changes = self._compute_diff_and_changes(pre_checkpoint, namespace, tracking)
+        finally:
+            clear_container_cache()
+        W = compute_cell_write_locs(tracking, typed_changes, namespace, self._stable_map)
+        if not W:
+            return self.get_stale_cells()
+        state = self._notebook_state
+        for cid in self._cell_order:
+            if not state.has_record(cid) or not state.is_clean(cid):
+                continue
+            hit = wlocs_conflict_rlocs(W, state.reads.get(cid, frozenset())) | \
+                wlocs_conflict_wlocs(W, state.writes.get(cid, frozenset()))
+            for w in hit:
+                state.add_reason(cid, Reason(ReasonType.FORWARD_STALE, loc=w.display_name(), cell_id="<no cell>"))
+            if hit:
+                log(f"[Anonymous] wrote {sorted(w.display_name() for w in hit)}: {self._cell_id_to_alpha(cid)} stale")
+        return self.get_stale_cells()
+
+    def record_empty_execution(self, cell_id: str) -> List[str]:
+        """[Inst-Run] for a cell that ran with R = W = ∅ (empty, comment-only,
+        state-free magic, %diagnostic). Same staleness rules as check(), with
+        W'ᵢ = ∅: ForwardStale for the old writes, and BackwardStale for every
+        dropped location (AUDIT-21; previously forward only). Returns the
+        current stale cells."""
+        from flowbook.util.output import log
+
+        state = self._notebook_state
+        old_writes = state.writes.get(cell_id, frozenset())
+        state.reads[cell_id] = frozenset()
+        state.writes[cell_id] = frozenset()
+        state.tracking_data.pop(cell_id, None)
+        state.typed_changes.pop(cell_id, None)
+        state.frame_columns.pop(cell_id, None)
+
+        if old_writes and cell_id in self._cell_order:
+            pos = self._cell_order.index(cell_id)
+            state.propagate_staleness(cell_id, old_writes)
+            candidates = self._cell_order[:pos]
+            for loc in sorted(old_writes, key=lambda w: w.display_name()):
+                last_j = self._last_writer_covering(loc, candidates, self._namespace_hint)
+                if last_j is not None and state.is_clean(last_j):
+                    state.add_reason(
+                        last_j,
+                        Reason(ReasonType.BACKWARD_STALE, loc=loc.display_name(), cell_id=cell_id),
+                    )
+                    log(f"[Inst-Run] {cell_id}: dropped {loc.display_name()} marks {self._cell_id_to_alpha(last_j)} stale")
+
+        state.set_clean(cell_id)
+        return self.get_stale_cells()
 
     def get_stale_cells(self) -> List[str]:
         """
@@ -2218,6 +2229,12 @@ class ReproducibilityEnforcer:
             log(f"[Inst-Edit] Cell {cell_id} marked stale (CODE_CHANGED)")
 
             return self.get_stale_cells()
+
+    def mark_execution_error(self, cell_id: str) -> List[str]:
+        """The cell's last run raised and was rolled back: mark it STALE with
+        EXECUTION_ERROR. R and W keep the last committed run (as for an edit)."""
+        self._notebook_state.add_reason(cell_id, Reason(ReasonType.EXECUTION_ERROR))
+        return self.get_stale_cells()
 
     def set_fingerprint(self, cell_id: str, fingerprint: Optional[str]) -> None:
         """Store the AST fingerprint of the source last executed for a cell.
@@ -2442,6 +2459,8 @@ class ReproducibilityEnforcer:
         self._pending_checkpoint_deletion = None
         self._pending_snapshot = None
         self._stable_map.clear()
+        self._ambient = set()
+        self._ambient_initialized = False
 
     def rollback_last_check(self) -> None:
         """

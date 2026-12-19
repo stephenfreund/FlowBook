@@ -36,7 +36,6 @@ def sessions():
         s.close()
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-20: a cell that raises skips the enforcer; without cell_edited it stays CLEAN with its old read/write sets")
 def test_exception_in_rerun_of_new_source_leaves_cell_clean(sessions):
     """Kernel skips the enforcer when a cell raises; if the client did not
     (yet) send cell_edited -- 1 s debounce, moved cell, background tab, reload,
@@ -55,7 +54,6 @@ def test_exception_in_rerun_of_new_source_leaves_cell_clean(sessions):
     assert stale != [] or s.outputs == fresh.outputs
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-21: _execute_without_enforcer drops writes without BackwardStale")
 def test_comment_only_rerun_skips_backward_staleness(sessions):
     """_execute_without_enforcer (empty/comment-only/!shell/%diagnostic/
     allow-listed magic) only propagates FORWARD staleness for dropped writes;
@@ -74,7 +72,6 @@ def test_comment_only_rerun_skips_backward_staleness(sessions):
 
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-22: the kernel adopts whichever client's cell order arrives last; a stale order from a second client silently undoes a move")
 def test_second_client_stale_order_silently_reverts_move(sessions):
     """Shared kernel: last notebook_structure wins.  JupyterLab moves reader R
     above writer W (kernel correctly marks R stale); MCP, with a stale copy

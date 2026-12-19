@@ -18,8 +18,6 @@ def h():
     return ReproducibilityTestHelper()
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-9: snapshot_cell_state stores the live CellStatus; "
-                                       "check() mutates it, so rollback restores a CLEAN status")
 def test_rollback_after_rejected_rerun_keeps_edited_cell_stale(h):
     h.set_cell_order(["A", "B"])
     h.execute_cell("A", {}, {"x": 0}, writes={"x"})
@@ -32,8 +30,6 @@ def test_rollback_after_rejected_rerun_keeps_edited_cell_stale(h):
     assert "B" in h.sdc.get_stale_cells()
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-9: a never-run cell rejected and rolled back keeps a "
-                                       "spurious violation reason instead of NEVER_EXECUTED")
 def test_rollback_restores_never_executed_reason(h):
     h.set_cell_order(["A", "B", "C"])
     h.execute_cell("A", {}, {"x": 0}, writes={"x"})
@@ -45,8 +41,6 @@ def test_rollback_restores_never_executed_reason(h):
     assert after == before == {"never_executed"}
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-1: MOVE checks only read/write conflicts with crossed "
-                                       "cells (paper/Lean: move = delete + insert)")
 def test_move_marks_write_write_overlap_and_moved_cell_stale(h):
     h.set_cell_order(["M", "X", "Z"])
     h.execute_cell("M", {}, {"y": 1}, writes={"y"})
@@ -60,8 +54,6 @@ def test_move_marks_write_write_overlap_and_moved_cell_stale(h):
     assert {"M", "X", "Z"} <= stale
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-2: WriteAboveRead exempts any name already in the "
-                                       "namespace (\"ambient\")")
 def test_write_above_read_has_no_ambient_exemption(h):
     h.set_cell_order(["A", "B"])
     h.execute_cell("A", {}, {"y": 1}, writes={"y"})          # A writes y, not x
@@ -69,20 +61,21 @@ def test_write_above_read_has_no_ambient_exemption(h):
     assert any(e.error_type.value == "write_before_read" for e in r.errors)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-2: WriteAboveRead never checks column-level reads")
 def test_write_above_read_checks_columns(h):
-    df = pd.DataFrame({"a": [1], "c": [2]})
-    h.set_cell_order(["A", "B"])
-    h.execute_cell("A", {}, {"df": df.copy()}, writes={"df"}, column_writes={"df": {"a"}})
-    # Pretend A's record says it created only column a; B reads df['c'].
-    h.sdc._notebook_state.writes["A"] = frozenset(
-        w for w in h.sdc._notebook_state.writes["A"] if not (w.type.value == "col" and w.name == "c"))
-    r = h.execute_cell("B", {"df": df.copy()}, {"df": df.copy()}, reads={"df"},
-                       column_reads={"df": {"c"}})
-    assert r.has_errors()
+    """A creates df with column a; B (later deleted) added column c; C reads
+    df['c']. After the delete, nothing above C produces df['c']."""
+    df_a = pd.DataFrame({"a": [1]})
+    df_b = df_a.copy()
+    df_b["c"] = [2]
+    h.set_cell_order(["A", "B", "C"])
+    h.execute_cell("A", {}, {"df": df_a}, writes={"df"})
+    h.execute_cell("B", {"df": df_a}, {"df": df_b}, column_writes={"df": {"c"}})
+    h.execute_cell("C", {"df": df_b}, {"df": df_b}, reads={"df"}, column_reads={"df": {"c"}})
+    h.set_cell_order(["A", "C"])                             # delete B; df['c'] stays
+    r = h.execute_cell("C", {"df": df_b}, {"df": df_b}, reads={"df"}, column_reads={"df": {"c"}})
+    assert any(e.error_type.value == "write_before_read" for e in r.errors)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-12: NoWriteAfterRead skips stale earlier cells")
 def test_no_write_after_read_considers_stale_cells(h):
     h.set_cell_order(["A", "B", "C"])
     h.execute_cell("A", {}, {"x": 1}, writes={"x"})

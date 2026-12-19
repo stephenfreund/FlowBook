@@ -86,8 +86,6 @@ def test_figure3_2_unwritten_read_leaves_cell_stale(notebook):
     assert "D" in _sync(s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-25: a read of a never-defined name ends in a plain "
-                                       "NameError with no WriteAboveRead report (Fig. 3.2 shows one)")
 def test_figure3_2_write_above_read_reported(notebook):
     s = notebook(dict(_FIG32))
     s.run("D")

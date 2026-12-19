@@ -162,7 +162,10 @@ class TestSharedKernel:
 
         # S2's cell IDs are un-normalized (original IDs)
         cell_ids_s2 = s2.get_cell_order()
-        # S2 runs cell B equivalent (y = x + 1) on the SAME kernel
+        # S2 runs its cells on the SAME kernel. Its ids differ from S1's, so
+        # S1's "A" is not in S2's cell order: S2 runs its own x = 1 first, or
+        # y = x + 1 would read x with no writer above it (WriteAboveRead).
+        assert s2.run_cell(cell_ids_s2[0])["status"] == "ok"
         r2 = s2.run_cell(cell_ids_s2[1])
         assert r2["status"] == "ok"
 

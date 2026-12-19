@@ -367,7 +367,7 @@ from flowbook.kernel_support.tracking import TrackingDict, rollback_module_bindi
 from flowbook.util.cell_index import index_to_alpha
 from flowbook.util.output import error, log, timer, output
 
-from flowbook.kernel.models import ReproducibilityMetadata
+from flowbook.kernel.models import ErrorType, ReproducibilityError, ReproducibilityMetadata
 from flowbook.kernel.protocol import (
     COMM_TARGET,
     IOPUB_MSG_TYPE,
@@ -459,6 +459,7 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
         # Reproducibility enforcement
         self._enforcer = ReproducibilityEnforcer(self._checkpoint)
+        self._enforcer.set_namespace(self.shell.user_ns)
 
         # Continue after violation flag (default: stop on violation)
         self._continue_after_violation: bool = False
@@ -563,6 +564,51 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
     # Structured message handlers (called by _handle_flowbook_message and
     # by magic command wrappers)
     # =========================================================================
+
+    def _report_undefined_name(self, result: dict) -> None:
+        """A NameError for a name no cell above writes is a WriteAboveRead
+        violation (paper Fig. 3.2); report it as one (AUDIT-25)."""
+        import re as _re
+        if result.get("ename") != "NameError":
+            return
+        m = _re.search(r"name '([^']+)' is not defined", str(result.get("evalue", "")))
+        if not m:
+            return
+        name = m.group(1)
+        order = self._enforcer.cell_order
+        pos = order.index(self._cell_id) if self._cell_id in order else len(order)
+        state = self._enforcer._notebook_state
+        for cid in order[:pos]:
+            t = state.get_tracking(cid)
+            if t is not None and name in (t.writes or set()):
+                return
+        alpha = index_to_alpha(pos) if self._cell_id in order else self._cell_id
+        err = ReproducibilityError(
+            error_type=ErrorType.WRITE_BEFORE_READ,
+            cell_id=self._cell_id,
+            locations=[name],
+            message=f"Cell {alpha} reads {name} not written by any cell above",
+        )
+        self._send_predicate_violation(err, accepted=False)
+
+    def _send_stale_update(self) -> None:
+        """Send the current stale set and reasons (cell_id "": not a cell's
+        own metadata). Clients replace their stale set with it."""
+        try:
+            state = self._enforcer._notebook_state
+            metadata = ReproducibilityMetadata(
+                cell_id="",
+                execution_seq=self._enforcer.seq_counter,
+                read_locs=[],
+                write_locs=[],
+                changed_locs=[],
+                stale_cells=state.get_stale_cells(),
+                cell_order=self._enforcer.cell_order,
+                staleness_reasons=state.get_all_reasons(),
+            )
+            self._send_flowbook_message(build_metadata_message(metadata))
+        except Exception as e:  # pragma: no cover - defensive
+            log(f"[stale_update] ERROR: {e}")
 
     def _process_structure_update(self, cell_order: list) -> None:
         """Process a notebook_structure command with a structured cell order list.
@@ -772,9 +818,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         Control whether execution continues after Reproducibility violations.
 
         Usage:
-            %continue_after_violation        - Enable (continue after violations, default)
-            %continue_after_violation on     - Enable (continue after violations)
-            %continue_after_violation off    - Disable (stop on violation)
+            %continue_after_violation        - Enable (no argument = on)
+            %continue_after_violation on     - Enable: keep the run, mark the cell
+                                               STALE (accepted_violation)
+            %continue_after_violation off    - Disable (default): reject and roll back
             %continue_after_violation ?      - Show current status
         """
         arg = line.strip().lower()
@@ -1266,6 +1313,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
             # Create TrackingDict wrapping user_global_ns
             tracking_dict = TrackingDict(self.shell.user_global_ns)
             self.shell.user_ns = tracking_dict
+            if getattr(self, "_enforcer", None) is not None:
+                self._enforcer.set_namespace(tracking_dict)
 
             # Patch run_code to use TrackingDict for both globals and locals
             self._patch_run_code(tracking_dict)
@@ -1446,6 +1495,20 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
         with timer(message=f"do_execute: {self._cell_id}"):
             try:
+                # Ambient names (WriteAboveRead exemption, AUDIT-2): whatever the
+                # user namespace holds before the first execution (IPython's
+                # In/Out/get_ipython/exit, startup-file names). Captured once.
+                if not getattr(self, "_ambient_captured", False):
+                    self._ambient_captured = True
+                    try:
+                        self._enforcer.add_ambient(
+                            set(dict.keys(self.shell.user_ns))
+                            if isinstance(self.shell.user_ns, dict)
+                            else set(self.shell.user_ns.keys())
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive
+                        log(f"[Ambient] could not capture startup names: {exc}")
+
                 # Who is driving this execution (default human). Clients that
                 # act on behalf of an LLM send actor="ai" in execute metadata.
                 self._actor = (cell_meta or {}).get("actor", "user")
@@ -1462,6 +1525,15 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 # Capture the raw source (before magic stripping) for the [Inst-Edit]
                 # fingerprint, so it matches the source the frontend/MCP send on edit.
                 original_code = code
+
+                # [Inst-Edit] on every execute (AUDIT-20): if the source differs
+                # from what this cell last committed, the cell was edited even
+                # if no client sent cell_edited (debounce, reload, a moved cell,
+                # a non-FlowBook client). Apply the edit before running.
+                if self._cell_id and self._enforcer._notebook_state.has_record(self._cell_id):
+                    _stored_fp = self._enforcer.get_fingerprint(self._cell_id)
+                    if _stored_fp is None or _stored_fp != self._source_fingerprint(original_code):
+                        self._enforcer.mark_cell_edited(self._cell_id)
 
                 # Check for notebook_structure magic (parse and remove if present)
                 code = self._process_structure_magic(code)
@@ -1596,6 +1668,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                     # Timeout occurred - restore pre-state
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
                     self._apply_restore_memo()
+                    if self._cell_id:
+                        self._enforcer.mark_execution_error(self._cell_id)
                     return self._handle_timeout_error(timeout)
                 finally:
                     timeout_handler.cancel()
@@ -1606,6 +1680,12 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 if result.get("status") == "error":
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
                     self._apply_restore_memo()
+                    # The recorded output is now a traceback: the cell is STALE
+                    # (AUDIT-20), and clients learn the current stale set.
+                    if self._cell_id:
+                        self._enforcer.mark_execution_error(self._cell_id)
+                        self._report_undefined_name(result)
+                        self._send_stale_update()
                     return result
 
                 # Add uncopyable variables to writes if configured (conservative soundness)
@@ -1619,6 +1699,17 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 # NOTE: We diff pre_checkpoint against the live namespace (user_ns)
                 # instead of creating a post-checkpoint. This eliminates ~50% of
                 # checkpoint overhead by avoiding the second deep copy.
+                if tracking and not self._cell_id:
+                    # No cell id (console, debugger, inspector): an anonymous
+                    # cell above every cell (AUDIT-6).
+                    try:
+                        self._enforcer.check_anonymous(
+                            pre_checkpoint, self.shell.user_ns, tracking
+                        )
+                        self._send_stale_update()
+                    finally:
+                        self._checkpoints.delete(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
+
                 if tracking and self._cell_id:
                     # Capture stale cells before check to compute newly stale
                     stale_before = set(self._enforcer.get_stale_cells())
@@ -1647,6 +1738,13 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
                             # ROLLBACK: Restore enforcer analysis state
                             self._enforcer.rollback_last_check()
+                            # Clients treat stale_cells as the absolute stale
+                            # set, so report the current one, not check()'s
+                            # (empty) propagation result (AUDIT-10).
+                            sdc_result.stale_cells = self._enforcer.get_stale_cells()
+                            sdc_result.staleness_reasons = (
+                                self._enforcer._notebook_state.get_all_reasons()
+                            )
 
                             # Send ALL violations to frontend (rejected)
                             for err in sdc_result.errors:
@@ -1967,25 +2065,9 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         )
 
         if self._cell_id:
-            state = self._enforcer._notebook_state
-
-            # Capture old writes BEFORE clearing — needed for ForwardStale propagation
-            old_writes = state.writes.get(self._cell_id, frozenset())
-
-            # Clear R/W: this cell has no reads or writes now
-            state.reads[self._cell_id] = frozenset()
-            state.writes[self._cell_id] = frozenset()
-            state.tracking_data.pop(self._cell_id, None)
-            state.typed_changes.pop(self._cell_id, None)
-
-            # Propagate ForwardStale for removed writes:
-            # If the cell previously wrote x and now doesn't, cells reading x
-            # or writing x must become stale.
-            if old_writes:
-                state.propagate_staleness(self._cell_id, old_writes)
-
-            # Mark clean AFTER propagation (so this cell isn't self-staled)
-            state.set_clean(self._cell_id)
+            # R = W = ∅ now: forward and backward staleness for the dropped
+            # writes, exactly as check() would (AUDIT-21).
+            self._enforcer.record_empty_execution(self._cell_id)
 
         # Shell escape hatch, made visible (audit): `!cmd` lines run
         # subprocesses whose file/environment effects FlowBook cannot track

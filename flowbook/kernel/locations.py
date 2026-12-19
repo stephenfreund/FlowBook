@@ -543,6 +543,58 @@ def wlocs_conflict_wlocs(writes1: WriteLocSet, writes2: WriteLocSet) -> WriteLoc
 
 
 # =============================================================================
+# Covering: ▷ / ▷▷ plus "rebinding x writes every part of the frame bound to x"
+# =============================================================================
+# Var(x) ▷ Col(x, c) is false by design: precision for readers, because a
+# column read always carries Var(x) too. A *last-writer* search has no such
+# companion: if cell i stops writing Col(d, c), the cell that must restore it
+# may be the one that bound d (Var(x)). These helpers answer "does writing w
+# produce location l?" for that search and for WriteAboveRead.
+#
+#   covers(w, l) ≝ w ▷ l (or w ▷▷ l)  ∨  (w = Var(x) ∧ l ∈ {Col, Cols, Rows}(d)
+#                                          ∧ d is the frame x is bound to)
+#
+# "d is the frame x is bound to" matches by stable loc_id when a resolver is
+# given (``loc_id_of_var(x)``) or by the variable name recorded in d: either
+# match counts, since over-approximating a last writer only marks more stale.
+
+
+def _var_binds_frame(var: str, q: Optional[Qualifier], loc_id_of_var=None) -> bool:
+    if q is None:
+        return False
+    if isinstance(q, LocRef):
+        if q.var_name == var:
+            return True
+        if loc_id_of_var is not None:
+            lid = loc_id_of_var(var)
+            return lid is not None and lid == q.loc_id
+        return False
+    return q == var
+
+
+def write_covers_read(w: WriteLoc, r: ReadLoc, loc_id_of_var=None) -> bool:
+    """Does writing ``w`` produce the value read at ``r``? (▷ plus Var covering.)"""
+    if write_conflicts_read(w, r):
+        return True
+    if w.type == WriteLocType.VAR and r.type in (
+        ReadLocType.COLUMN, ReadLocType.COLS, ReadLocType.ROWS
+    ):
+        return _var_binds_frame(w.name, r.qualifier, loc_id_of_var)
+    return False
+
+
+def write_covers_write(w1: WriteLoc, w2: WriteLoc, loc_id_of_var=None) -> bool:
+    """Does writing ``w1`` produce location ``w2``? (▷▷ plus Var covering.)"""
+    if write_conflicts_write(w1, w2):
+        return True
+    if w1.type == WriteLocType.VAR and w2.type in (
+        WriteLocType.COL, WriteLocType.COLS, WriteLocType.ROWS
+    ):
+        return _var_binds_frame(w1.name, w2.qualifier, loc_id_of_var)
+    return False
+
+
+# =============================================================================
 # Typed Formal Predicates
 # =============================================================================
 # These are the typed (column-aware) versions of the formal predicates from

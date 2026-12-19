@@ -246,7 +246,7 @@ class TestForwardContaminationColumnPrecision:
         df_b["price"] = [99, 99]
         self.helper.execute_cell(
             "b", {"df": df.copy()}, {"df": df_b},
-            reads={"df"}, writes={"df"},
+            reads={"df"}, writes=set(),  # a column assignment does not rebind df (real kernel: Col(df,c) only)
             column_reads={"df": set()}, column_writes={"df": {"price"}},
             continue_on_violation=True,
         )
