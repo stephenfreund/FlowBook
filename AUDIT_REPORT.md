@@ -1,7 +1,7 @@
 # FlowBook paper-conformance audit
 
 **Scope.** I compared the paper (*FlowBook: Dynamic Enforcement of Output Consistency in Computational
-Notebooks*, FSE submission, 20 pp.) and the Lean development in `lean-proofs/` with the implementation on
+Notebooks*, FSE submission, 20 pp.) and the supplement (`FlowBookSupplementalMaterialsProof.pdf`), the archived spec `FORMAL_DEVELOPMENT.md`, and the Lean development in `lean-proofs/` with the implementation on
 branch `submission-v3` (commit `2893bf9`). I checked the system by reading the code and by driving a real
 `flowbook_kernel` through interactive sessions. No product code was changed. Every issue below has a
 regression test that encodes the behavior the paper requires. Each such test is a **strict xfail** (Python)
@@ -24,6 +24,7 @@ cells clean but a different output is labeled **SOUNDNESS** below.
 | Data corruption of the user's live objects | AUDIT-16 |
 | Divergence from the paper's definitions (not unsound) | AUDIT-12, 24; T2 |
 | Documentation, tests, packaging, CI | D1–D9 |
+| `FORMAL_DEVELOPMENT.md` vs. supplement and code (§9) | FD-1–FD-10, FC-1–FC-11 |
 
 ## Suggested fix order
 
@@ -42,7 +43,7 @@ cells clean but a different output is labeled **SOUNDNESS** below.
 4. **Element-wise updates** (AUDIT-4): reject them, as the paper says, or model them as read + write.
 5. **Checkpoint fidelity** (AUDIT-13–18): use a strict diff, never mutate live objects, preserve view aliasing.
 6. **Escape hatches** (AUDIT-6, 7, 21; T4–T9): id-less executions, native and out-of-cwd I/O, `__main__`, magics.
-7. **Housekeeping** (D1–D9): add the missing spec, run the full suite in CI, pin `mcp<2`, and align names and
+7. **Housekeeping** (D1–D9, §9): reconcile the restored spec with the supplement, run the full suite in CI, pin `mcp<2`, and align names and
    figure numbers with the paper.
 
 New tests, all on branch `paper-audit`:
@@ -138,8 +139,12 @@ rejected, `df.at` writes are rejected, and delete triggers forward staleness.
 - **Code:** `_check_backward_mutation_new` skips stale earlier cells (`:1779-1783`).
 - **Repro:** A `x=1`, B `print(x)`, edit B (now stale), run C `x=2`: accepted. Rerunning B is then rejected
   (NoReadBeforeWrite), so B is stuck.
-- **Effect:** not unsound, but a clean cell violates Lean's `RerunConsistent`, so the mechanized invariant
-  does not describe the implementation.
+- **Effect:** not unsound, but a clean cell violates rerun consistency (supplement Def. 2.2(3), Lean
+  `RerunConsistent`), so the implementation does not maintain the invariant the proofs state.
+  - The supplement's Preservation proof (subcase j < i) uses `NoWriteBelowRead` only against CLEAN `j`.
+    So the weaker rule probably suffices for Preservation and Output Consistency, but nobody has proved it.
+  - `FORMAL_DEVELOPMENT.md` documents the weaker rule ("clean cells only", §10), and its invariant (§4) omits
+    `NoWriteBelowRead`. On this point the spec agrees with the code but not with the supplement (see §10).
 - **Fix:** check every earlier executed cell, or document and prove the weaker rule.
 - **Tests:** `test_write_of_location_read_by_stale_earlier_cell_rejected`, `test_no_write_after_read_considers_stale_cells`.
 
@@ -380,10 +385,14 @@ Minor: `_process_diagnostic_magic` (`flowbook_kernel.py:1794`) also matches `%di
 
 ## 8. Documentation, tests, packaging and CI
 
-- **D1 — The formal spec the code points to is missing.**
-  - `FORMAL_DEVELOPMENT.md`, `CONFLICT_RELATION.md`, `analysis.md` and `main.tex` are referenced about 55
-    times in `flowbook/` (32 in `reproducibility_enforcer.py` alone), and by `CLAUDE.md` and the `sync-spec`
-    skill, but none exists in the repo.
+- **D1 — The formal spec the code points to was not on the branch.**
+  - `FORMAL_DEVELOPMENT.md`, `CONFLICT_RELATION.md`, `analysis.md` and `main.tex` are referenced about 55 times
+    in `flowbook/` (32 in `reproducibility_enforcer.py` alone), and by `CLAUDE.md` and the `sync-spec` skill.
+  - `FORMAL_DEVELOPMENT.md` and `CONFLICT_RELATION.md` live only on the `_archived` branch (last changed
+    2026-04-04). `FORMAL_DEVELOPMENT.md` is now copied into `paper-audit` and assessed in §10.
+    `CONFLICT_RELATION.md` is still only on `_archived`.
+  - `analysis.md` and `main.tex` are on no branch. The supplement's PDF (`FlowBookSupplementalMaterialsProof.pdf`)
+    is the closest thing to `main.tex`.
   - `CLAUDE.md` also lists `MCP_ARCHITECTURE.md` and `FRONTEND_TESTING.md`, which are missing too.
   - `CLAUDE.md` says the MCP server has both "32 tools" and "26 tools"; 32 is correct.
 - **D2 — Naming and figure numbering are out of sync with the paper.**
@@ -412,12 +421,84 @@ Minor: `_process_diagnostic_magic` (`flowbook_kernel.py:1794`) also matches `%di
 - **D8 — Full VFS mode is on by default.** Files written by a notebook go to an overlay and reach disk only
   after `%commit_files`. This is a surprising user-facing semantic, and the paper does not mention it (§4.5
   only mentions checkpoint and rollback).
-- **D9 — Lean proofs.** They contain no `sorry`, `admit` or `axiom`, and they model the paper faithfully,
+- **D9 — Lean proofs.** They contain no `sorry`, `admit` or `axiom`, and they model the paper and supplement faithfully,
   including move = delete + insert and the all-cells predicates. I could not build them here, because the
   Lean toolchain download host is blocked in this sandbox. Several items above (AUDIT-1, 2, 3, 12) are places
   where the implementation does not follow the verified model.
 
-## 9. Baseline test results (before the new tests)
+## 9. `FORMAL_DEVELOPMENT.md` vs. the paper, the supplement and the code
+
+I copied `FORMAL_DEVELOPMENT.md` (1011 lines) unchanged from `_archived`. I compared it with the paper, with the
+supplement `FlowBookSupplementalMaterialsProof.pdf` (11 pp., in the repo root on `main`, `submission-v2`,
+`submission-v3`) and with the code.
+
+**Mechanical checks:**
+- Every code section reference resolves. The code cites `FORMAL_DEVELOPMENT.md` §1.3, §3–§3.5, §8–§8.3, §9.1,
+  §10 and §10.1 about 50 times, and every cited section exists.
+- Almost every code symbol resolves. The doc names about 110 functions, classes and fields; all exist except
+  `_extractReproducibilityMetadata`, which was removed (a comment at `executionhook.ts:642` says so).
+- The doc is the specification the `sync-spec` skill and `CLAUDE.md` expect. Restoring it makes those workflows
+  usable again.
+
+**Overall:** the doc is a mixture of three things:
+1. An **older copy of the supplement** (§1–§6), with the pre-paper predicate names, a weaker invariant and
+   shorter proofs.
+2. An **accurate description of the implementation's refinements** (§8–§12): typed locations, `▷`/`▷▷`,
+   StableIdMap, structural tracking.
+3. An **implementation map** (§7) that is partly out of date.
+
+The doc is closer to the code than the supplement is. Several audit findings are places where the code departs
+from *both* the doc and the supplement. In two places (BackwardStale and Move) the doc describes the correct rule
+and the code does not implement it.
+
+### 9.1 Where the doc and the supplement/paper differ
+
+| # | Topic | Supplement / paper | `FORMAL_DEVELOPMENT.md` | Assessment |
+|---|---|---|---|---|
+| FD-1 | Predicate names | `WriteAboveRead`, `NoReadAboveWrite`, `NoWriteBelowRead` (Def. 2.1; paper Fig. 3) | `WriteBeforeRead`, `NoReadBeforeWrite`, `NoWriteAfterRead` throughout. The §7 "main.tex" column also uses the old names. | Rename in the doc (and ideally in the code and UI), or add a correspondence table. The "main.tex" column is out of date against the supplement. |
+| FD-2 | Well-formedness invariant | Def. 2.2: a clean cell must be **rerun consistent**, i.e. all four predicates hold, including `NoWriteBelowRead`. | §4 Invariant 4.1 lists only `R_i ∩ W_{i..n} = ∅` and `R_i ⊆ W_{1..i-1}`, with no `NoWriteBelowRead`. | The doc's weaker invariant matches the code (AUDIT-12) but is not the theorem the supplement proves. Either prove Preservation/Output Consistency for the weaker invariant (the supplement's proofs appear to use `NoWriteBelowRead` only against clean cells), or change the code. |
+| FD-3 | Predicates as enforced | Pure set predicates over all cells. | §10 restates two of them with implementation weakenings: `WriteBeforeRead` gets an `r ∈ ambient` disjunct, and `NoWriteAfterRead` is "(clean cells only)". §3.2 still gives the unweakened forms. | The doc contradicts itself (§3.2 vs §10). The ambient disjunct is the root of AUDIT-2 and has no counterpart in the paper or supplement. |
+| FD-4 | `RecoverableMutation` | Not part of the formal rules. The supplement assumes the evaluation judgment returns the exact write set (“`Σ'` is updated from `Σ` only at `w`”); the paper's §4.1 describes the diff as an implementation mechanism. | Listed as a fifth validity predicate (§3.2), but **missing from the [Inst-Run] antecedents** (§3.4). | Clarify that it is the mechanism that establishes the supplement's assumption that evaluation only changes `w`. AUDIT-13/14 and T6/T10 are cases where that assumption fails. |
+| FD-5 | Insert notation | Fig. 8 [Std-Insert] writes `C' = C[i := c]`, `O' = O[i := ⊥]`; Fig. 9 [Inst-Insert] writes `R' = R[i := ∅]`, `W' = W[i := ∅]`, `T' = T[i := STALE]`. By the supplement's own notation (“`X[i := v]` … position i updated to v”) that is **replacement, not insertion**, contradicting the prose (“shifting cells i through n”) and [Std-Delete]'s explicit splicing. | Correct: `C_{1..i-1}, c, C_{i..n}` and the same for O, T, R, W. | **Supplement bug.** Copy the doc's splice notation into Figs. 8 and 9. The Lean model uses insertion, so the proofs are unaffected. |
+| FD-6 | Delete preservation proof | Supplement §3, [Inst-Delete] case: “The rule … marks cell j stale if `R_j ∩ W_i ≠ ∅`”. | Rule as in Fig. 9: ForwardStale (reads **and writes**) plus BackwardStale. | Supplement prose understates the rule (it omits write-write and backward). Not wrong for the proof, but inconsistent with Fig. 9. |
+| FD-7 | Progress | Assumption 2.5 (determinism), Theorem 2.6, Lemmas 5.1–5.2, and the counterexample cell `U`. | Absent. | The doc predates Progress. Add it, with a pointer to the toolbar's "run next stale" (`toolbar.ts`) as the strategy the theorem covers. |
+| FD-8 | Proofs | Full proofs for Preservation (all cases) and Output Consistency, plus a Lean mechanization. | §5 and §6 are sketches; the §6 Delete case is one sentence; the Lean development is not mentioned. | Point to the supplement and `lean-proofs/` instead of keeping a second, weaker proof. |
+| FD-9 | Location model | `ℓ ::= x \| d.c`, intersection `∩` (paper §4.2 adds attributes informally). | `Var/Col/Cols/Rows/File`, `▷` and `▷▷` (§8, §10). It notes the change (“The paper uses ∩ … the implementation uses ▷”) but gives **no argument** that the ▷-refinement preserves the theorems. | Key gap. The proofs need the property “evaluation depends only on `R_i`”. Under `▷`, `Var(df)` does not cover columns, so the refinement is sound only if column reads are recorded completely. T1/T2 show they are not, and AUDIT-3 is the write-side analogue. State the needed "coverage" obligation explicitly. |
+| FD-10 | Unmodeled behavior | — | Not covered in either document: file locations / VFS (`File(p)` appears only in tables), uncopyable variables, `%diagnostic` cells, `continue_after_violation`, executions without a cell id, cells that raise, and magics that bypass the enforcer. | The paper's §4.3–§4.6 claims about these have no formal home. AUDIT-6, 7, 11, 20 and 21 and T7–T9 live in this gap. |
+
+### 9.2 Where the doc and the code differ
+
+| # | Doc says | Code does | Consequence |
+|---|---|---|---|
+| FC-1 | §3.5 / §7.4: [Inst-Move-*] = Delete then Insert (fresh STALE cell). The map lists `_handle_moves()` as the implementation. | `_handle_moves` uses a "crossed cells" read-conflict heuristic: no write-write check, and the moved cell is not made stale. | **AUDIT-1.** The doc (and the supplement and Lean) state the right rule; the code does not implement it, and the map hides that. |
+| FC-2 | §7.3 / §7.4: BackwardStale's LastWriter is computed “via `NotebookState.last_writer_for()` (variable level — coverage check)”. | `_compute_backward_staleness_syntactic` uses `wlocs_conflict_wlocs` (`▷▷`, where `Var(df) ▷▷ Col(df,c)` is false). `last_writer_for` is **not called anywhere outside tests**. | **AUDIT-3.** The documented variable-level rule would mark the frame's creator stale. The code drifted from the spec, and the spec was not updated. |
+| FC-3 | §7.2: `WriteBeforeRead` “Not strictly enforced (would reject reading undefined variables)”. | `_check_write_before_read` exists (`reproducibility_enforcer.py:1820`) and enforces it with the ambient exemption. | The map is out of date, and the "ambient" behavior behind AUDIT-2 is documented only in §10. |
+| FC-4 | §7.5: “BackwardStale check → `_check_backward_mutation_new()`”. | That function implements `NoWriteAfterRead`; BackwardStale is `_compute_backward_staleness*`. | Mapping error. |
+| FC-5 | §7.6: metadata goes out in the `flowbook` key of `display_data`; the frontend calls `_extractReproducibilityMetadata()`. | Metadata goes over the comm channel and the custom IOPub `flowbook_update` message; that function was removed. | Out of date (`CLAUDE.md` describes the current protocol correctly). |
+| FC-6 | §7.1: `R_i` ↦ `TrackingData.reads_before_writes`. | `R_i` is the `ReadLocSet` from `tracking_to_readlocset()` (Var plus column/structural/file reads), stored in `NotebookState.reads`. | Out of date; it understates column reads. |
+| FC-7 | §8.3: “DataFrame methods like `df.sum()` that read column data are intercepted to produce individual `Col(d,c)` reads.” §10 *Properties*: “Sound but conservative (may over-approximate staleness)”. | Only whitelisted methods are intercepted; derived frames, boolean masks and aliases lose their column reads (T1), and whole-frame reads omit `Cols(d)` (T2). | The soundness claim is **false** as stated: T1, T4–T10 and AUDIT-1–7 are under-approximations. Replace it with the coverage obligation from FD-9 and list the known gaps. |
+| FC-8 | §12.2: `.loc.__setitem__` “records row mutation (if row count changes)”. It does not say element-wise writes are rejected. | `.loc`/`.iloc` setitem is recorded as a `Col` write and accepted; `.at` is rejected. | The doc does not state the paper's rule that element-wise updates are rejected (Fig. 5b), and the code does not enforce it (**AUDIT-4**). Add the rule to the doc. |
+| FC-9 | §12.3: `DataFrameProvenance` in `df.attrs` is “reporting only … harmless”. | It is visible to user code, propagates to copies and breaks `to_parquet` / `json.dumps(df.attrs)`. | **AUDIT-19 / T11.** Not harmless. |
+| FC-10 | §11.3: “removed writes” are written `(W'ᵢ − Wᵢ)`. | — | Notation is reversed relative to §3.3, where `W` is old and `W'` is new (`Wᵢ \ W'ᵢ`). |
+| FC-11 | §3.3: “only recoverable writes … participate in staleness propagation”. | `_check_forward_contamination`/`_writes_of` sometimes use **only** the diff-derived writes of a later cell. | **AUDIT-5**, which also contradicts the doc's own §8.2 “Storage” paragraph (union of tracking and diff writes). |
+
+Checked and consistent with the code: the `▷` matrix (§8.3) and the `▷▷` matrix (§8.4) match
+`write_conflicts_read`/`write_conflicts_write` exactly (and the TS port, per the parity tests). StableIdMap and
+the memo transfer (§9.1–§9.2): `apply_memo` is called after checkpoint and restore (`flowbook_kernel.py:1509`,
+`_apply_restore_memo`). Structural `TrackingData` fields and their WriteLoc conversion (§12.2). [Inst-Delete]
+through `handle_delete` (forward plus backward, variable-level). `WRITE_OVERLAP` reasons (§11).
+
+### 9.3 Recommended actions
+1. Keep `FORMAL_DEVELOPMENT.md` on the main line (done on this branch). Also restore `CONFLICT_RELATION.md` from
+   `_archived`, or remove the 4 code comments that cite it.
+2. Make the supplement the source of truth for §1–§6: adopt its predicate names, Def. 2.2, Progress, and a pointer
+   to `lean-proofs/`. Keep §8–§12 as the "refinement" layer, and add the FD-9 coverage obligation that links them.
+3. Fix supplement Figs. 8/9 insert notation (FD-5) and the Delete proof prose (FD-6).
+4. Fix the map entries FC-3 through FC-6. Make FC-1, FC-2 and FC-8 code changes (AUDIT-1, 3, 4), so that the code
+   matches the doc rather than the reverse.
+5. Remove “Sound but conservative” (FC-7) until T1/T2 are fixed, or qualify it with the known gaps.
+
+## 10. Baseline test results (before the new tests)
 - `pytest flowbook -n 4`: 4444 passed, 111 skipped, 6 xfailed. The 2 failures are the flaky ones in D7, and
   the 5 import errors are the MCP modules in D6. After pinning `mcp<2`, the MCP suite passes (236).
 - `test_conformance_realkernel.py`: 15 passed, 6 xfailed. Jest: 139 passed.
