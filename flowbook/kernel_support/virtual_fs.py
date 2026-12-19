@@ -2,8 +2,19 @@
 VirtualFileSystem - Copy-on-write overlay for file I/O interception.
 
 Provides two modes:
-1. Full VFS mode: redirects writes to a temp overlay, preserving the real FS
-2. Tracking-only mode: records read/write paths without redirecting I/O
+1. Tracking-only mode (the kernel default, decision D-C): records read/write
+   paths without redirecting I/O. Before a cell first writes a path, its
+   current state is saved in an undo log; if the cell is rejected (or
+   raises), undo_cell_writes() restores it (a created file is removed).
+2. Full VFS mode (FLOWBOOK_VIRTUAL_FS=1 or %virtual_fs on): redirects writes
+   under the notebook directory to a temp overlay, preserving the real FS
+   until %commit_files.
+
+Scope: tracking covers every path except infrastructure (Python install,
+site-packages, per-user caches, Jupyter runtime, /proc, /usr, ...), FlowBook's
+and libraries' own temp entries, and __pycache__ (AUDIT-7). The overlay
+covers only the notebook directory. Native-code I/O (pyarrow, pandas
+parquet/feather/orc/hdf, h5py, pytables) is recorded by native_io.py.
 
 Per-cell tracking records which files were read-before-written (analogous to
 TrackingDict for variables). This feeds into the reproducibility enforcer
@@ -22,18 +33,22 @@ Known limitations:
   os.access, os.fstat, and functions bound before the patches were installed
   (e.g. `from os import stat` at import time). In full mode these also do
   not see the overlay.
-- The notebook directory itself is neither tracked nor overlaid (only paths
-  below it are), so in full mode os.listdir(".") lists the real directory
-  without the files earlier cells wrote to the overlay.
+- The notebook directory itself is not overlaid (only paths below it are),
+  so in full mode os.listdir(".") lists the real directory without the files
+  earlier cells wrote to the overlay.
+- The undo log copies a file before the cell's first write of it, so a cell
+  that rewrites a large file pays for one copy per execution.
 """
 
 import builtins
+import contextlib
 import errno
 import os
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass, field
-from typing import Optional, Set
+from typing import Dict, Optional, Set, Tuple
 
 
 @dataclass
@@ -45,6 +60,56 @@ class FileTrackingData:
 
 # Sentinel value for namespace patching
 _NOT_PRESENT = object()
+
+# Name prefixes of entries in the temp directory that belong to FlowBook or to
+# library machinery (process pools, font caches), not to the notebook (D-D)
+_INFRA_TEMP_PREFIXES = ("flowbook_", "joblib_", "loky-", "pymp-", "matplotlib-",
+                        "torchinductor_", "numba_", "tmpflowbook")
+
+
+def _with_sep(path: str) -> str:
+    return os.path.abspath(path).rstrip(os.sep) + os.sep
+
+
+def default_excluded_prefixes() -> Tuple[str, ...]:
+    """Paths that are infrastructure, not notebook state (AUDIT-7, 4.1).
+
+    File tracking covers every path except these: the Python installation and
+    site-packages, per-user caches and tool configuration, the Jupyter runtime
+    and data directories, and the virtual system trees. Each entry ends in a
+    separator, so ``/usr`` does not exclude ``/usrdata``.
+    """
+    import site
+    import sysconfig
+
+    prefixes: Set[str] = {sys.prefix, sys.base_prefix, sys.exec_prefix,
+                          sys.base_exec_prefix}
+    try:
+        prefixes.update(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        prefixes.add(site.getusersitepackages())
+    except Exception:
+        pass
+    try:
+        prefixes.update(v for k, v in sysconfig.get_paths().items()
+                        if k in ("stdlib", "platstdlib", "purelib", "platlib"))
+    except Exception:
+        pass
+    home = os.path.expanduser("~")
+    for d in (".cache", ".config", ".ipython", ".jupyter", ".local", ".matplotlib",
+              ".keras", ".nv", ".triton", ".npm", ".conda"):
+        prefixes.add(os.path.join(home, d))
+    prefixes.update(["/proc", "/sys", "/dev", "/etc", "/usr", "/lib", "/lib64", "/bin",
+                     "/sbin", "/run", "/var/run", "/var/lib", "/var/cache", "/snap"])
+    try:
+        from jupyter_core import paths as jpaths
+        prefixes.update([jpaths.jupyter_runtime_dir(), jpaths.jupyter_data_dir(),
+                         jpaths.jupyter_config_dir()])
+    except Exception:
+        pass
+    return tuple(sorted({_with_sep(p) for p in prefixes if p}))
 
 # os.stat as imported, before any patch. FlowBook's own overlay bookkeeping
 # checks existence with this, so it neither goes through the patched
@@ -110,9 +175,22 @@ class VirtualFileSystem:
         self._dir_probe_depth = 0
         self._cell_writes: Set[str] = set()
 
-        # Path filtering: only track paths under _notebook_dir (if set)
+        # Path filtering. Tracking covers every path but infrastructure
+        # (default_excluded_prefixes, FlowBook's and libraries' temp entries,
+        # __pycache__); the overlay (full mode) covers only _notebook_dir.
         self._notebook_dir: Optional[str] = None
         self._excluded_prefixes: Set[str] = set()
+        self._system_prefixes: Tuple[str, ...] = default_excluded_prefixes()
+        self._temp_dir: str = _with_sep(tempfile.gettempdir())
+
+        # Undo log (tracking-only mode): the state of each path just before
+        # the current cell first wrote it; None = it did not exist. Applied
+        # when the cell is rejected (undo_cell_writes).
+        self._undo: Dict[str, Optional[str]] = {}
+        self._undo_dir: Optional[str] = None
+        self._undo_active: bool = False
+        # While set, FlowBook's own file operations are not recorded
+        self._suspended: int = 0
 
         # Original functions (saved for unpatching)
         self._originals: dict = {}
@@ -171,6 +249,8 @@ class VirtualFileSystem:
         elif self._tracking_only:
             self._remove_patches()
             self._tracking_only = False
+        self._discard_undo()
+        self._undo_active = False
         self._read_paths.clear()
         self._write_paths.clear()
         self._deleted_paths.clear()
@@ -233,7 +313,8 @@ class VirtualFileSystem:
         return set(self._write_paths)
 
     def get_cell_file_tracking(self) -> FileTrackingData:
-        """Per-cell reads-before-writes and writes."""
+        """Per-cell reads-before-writes and writes (ends the cell's undo window)."""
+        self._undo_active = False
         return FileTrackingData(
             file_reads_before_writes=(
                 set(self._cell_reads_before_writes)
@@ -242,10 +323,88 @@ class VirtualFileSystem:
         )
 
     def reset_cell_tracking(self) -> None:
-        """Clear per-cell sets (keep overlay + cumulative)."""
+        """Clear per-cell sets (keep overlay + cumulative) and start a cell."""
         self._cell_reads_before_writes.clear()
         self._cell_probes.clear()
         self._cell_writes.clear()
+        self._discard_undo()
+        self._undo_active = True
+        try:
+            from flowbook.kernel_support.native_io import install_native_io
+            install_native_io(self)
+        except Exception:
+            pass
+
+    # =========================================================================
+    # Undo log (tracking-only mode)
+    # =========================================================================
+
+    @contextlib.contextmanager
+    def suspended(self):
+        """FlowBook's own file operations: not recorded, not undo-logged."""
+        self._suspended += 1
+        try:
+            yield
+        finally:
+            self._suspended -= 1
+
+    def _snapshot_for_undo(self, abs_path: str) -> None:
+        """Save the state of abs_path before the current cell's first write.
+
+        Only in tracking-only mode (full mode writes go to the overlay, which
+        rollback discards) and only while a cell runs.
+        """
+        if not (self._tracking_only and self._undo_active) or abs_path in self._undo:
+            return
+        with self.suspended():
+            try:
+                if not _real_exists(abs_path):
+                    self._undo[abs_path] = None
+                    return
+                if self._undo_dir is None:
+                    self._undo_dir = tempfile.mkdtemp(prefix="flowbook_undo_")
+                backup = os.path.join(self._undo_dir, str(len(self._undo)))
+                if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+                    shutil.copytree(abs_path, backup, symlinks=True)
+                else:
+                    shutil.copy2(abs_path, backup, follow_symlinks=False)
+                self._undo[abs_path] = backup
+            except OSError:
+                # Cannot snapshot (permissions, special file): not undoable
+                pass
+
+    def undo_paths(self) -> Set[str]:
+        """Paths the undo log can restore."""
+        return set(self._undo)
+
+    def undo_cell_writes(self) -> None:
+        """Put every path the current cell wrote back as it was (rejection)."""
+        with self.suspended():
+            for path, backup in reversed(list(self._undo.items())):
+                try:
+                    if os.path.lexists(path):
+                        if os.path.isdir(path) and not os.path.islink(path):
+                            shutil.rmtree(path)
+                        else:
+                            os.remove(path)
+                    if backup is None:
+                        continue
+                    if os.path.isdir(backup) and not os.path.islink(backup):
+                        shutil.copytree(backup, path, symlinks=True)
+                    else:
+                        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                        shutil.copy2(backup, path, follow_symlinks=False)
+                except OSError:
+                    from flowbook.util.output import log
+                    log(f"WARNING: could not roll back {path}")
+        self._discard_undo()
+
+    def _discard_undo(self) -> None:
+        self._undo.clear()
+        if self._undo_dir is not None:
+            with self.suspended():
+                shutil.rmtree(self._undo_dir, ignore_errors=True)
+            self._undo_dir = None
 
     # =========================================================================
     # Path Mapping
@@ -303,21 +462,39 @@ class VirtualFileSystem:
     def _should_track_path(self, abs_path: str) -> bool:
         """Check if a path should be tracked.
 
-        Only tracks files under the notebook directory tree (if set).
-        Always excludes internal FlowBook paths (the overlay) and explicitly
-        excluded prefixes.
+        Every path is tracked (AUDIT-7: a file outside the working directory
+        is still notebook state) except:
+        - the overlay and explicitly excluded prefixes (checkpoint storage);
+        - ``__pycache__`` entries;
+        - infrastructure (``default_excluded_prefixes``), unless the path is
+          under the notebook directory;
+        - FlowBook's and libraries' own entries in the temp directory
+          (``_INFRA_TEMP_PREFIXES``); other temp files are tracked (D-D).
         """
-        if self._in_overlay_dir(abs_path):
+        if self._suspended or self._in_overlay_dir(abs_path):
             return False
 
         # Filter out dynamically excluded prefixes (e.g., checkpoint storage dir)
         for prefix in self._excluded_prefixes:
-            if abs_path.startswith(prefix):
+            if abs_path == prefix or abs_path.startswith(prefix.rstrip(os.sep) + os.sep):
                 return False
 
-        # Only track files under the notebook directory tree
-        if self._notebook_dir is not None:
-            if not abs_path.startswith(self._notebook_dir):
+        if f"{os.sep}__pycache__{os.sep}" in abs_path or abs_path.endswith(
+                f"{os.sep}__pycache__"):
+            return False
+
+        nb = self._notebook_dir
+        if nb is not None and (abs_path + os.sep).startswith(nb):
+            return True
+
+        probe = abs_path + os.sep
+        for prefix in self._system_prefixes:
+            if probe.startswith(prefix):
+                return False
+
+        if probe.startswith(self._temp_dir):
+            first = abs_path[len(self._temp_dir):].split(os.sep, 1)[0]
+            if first.startswith(_INFRA_TEMP_PREFIXES):
                 return False
 
         return True
@@ -354,6 +531,7 @@ class VirtualFileSystem:
         abs_path = os.path.abspath(path)
         if not self._should_track_path(abs_path):
             return
+        self._snapshot_for_undo(abs_path)
         self._write_paths.add(abs_path)
         self._cell_writes.add(abs_path)
 

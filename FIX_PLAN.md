@@ -208,6 +208,25 @@ or `flowbook_compare_overhead` on a few notebooks).
 | 4.2 | AUDIT-7 | Wrap native I/O entry points: `pyarrow.parquet.read_table`/`write_table`, `pyarrow.feather`, `pandas.read_parquet`/`to_parquet`/`read_feather`/`to_feather`, `numpy.load`/`save`/`savez`, and `h5py.File`. Record `File(p)` reads/writes, and route writes under the notebook directory through the overlay so rollback covers them. | M |
 | 4.3 | D8 | Default to **tracking-only** mode, or keep full VFS but show a one-time visible notice that file writes are held until `%commit_files`. Document the semantics either way. *(Decision D-C.)* | S |
 
+**Status: done** (branch `audit-fixes`). Notes on what landed:
+- 4.1: `_should_track_path` tracks every path except `default_excluded_prefixes()` (Python install and
+  site-packages, `~/.cache`, `~/.config`, `~/.ipython`, `~/.jupyter`, `~/.local`, Jupyter runtime/data/config,
+  `/proc`, `/sys`, `/dev`, `/etc`, `/usr`, `/lib*`, `/run`, `/var/lib`, `/var/cache`), `__pycache__`, explicit
+  excludes (checkpoint storage) and the temp-dir entries FlowBook and libraries create (`flowbook_*`,
+  `joblib_*`, `loky-*`, `pymp-*`, `matplotlib-*`, ...). Other temp files are tracked (D-D). A path under the
+  notebook directory is always tracked. `_should_overlay` is unchanged (notebook directory only).
+- 4.2: new `kernel_support/native_io.py` wraps pyarrow parquet/feather/csv/orc/json, pandas
+  `read_/to_` parquet/feather/orc/hdf, `h5py.File` and `tables.open_file`. Wrappers install lazily at each
+  cell start for modules already imported (FlowBook imports none of them). In full mode, writes under the
+  notebook directory go to the overlay. `numpy.save`/`load` already went through `open` and needed nothing.
+- 4.3 (D-C): the kernel starts in tracking-only mode; `FLOWBOOK_VIRTUAL_FS=1` or `%virtual_fs on` selects the
+  overlay. To keep rejected cells from leaving files behind, tracking-only mode now keeps a per-cell **undo
+  log**: before a cell's first write of a path, the path's state is copied (or noted as absent), and
+  `_restore_checkpoint` applies it. The baseline kernel keeps the overlay (it isolates benchmark runs).
+- Smoke test (`test_joblib_and_matplotlib_smoke`): `joblib.Parallel(n_jobs=2)` and matplotlib run clean.
+- Existing tests updated on purpose: five `test_virtual_fs.py` tests that asserted paths outside the notebook
+  directory are untracked.
+
 **Exit criteria.** AUDIT-7/8 tests pass, and `test_virtual_fs.py` is updated for the split scopes. Smoke-test a
 joblib/loky `n_jobs=2` model fit and matplotlib inside the kernel, to show nothing outside the notebook directory
 is redirected.

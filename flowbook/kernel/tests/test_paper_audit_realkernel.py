@@ -149,8 +149,6 @@ def test_execution_without_cell_id_is_not_invisible(notebook):
         assert_output_consistent(notebook, s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-7: native I/O (pyarrow) bypasses the open() "
-                                       "interposition, so file reads/writes are not tracked")
 def test_native_file_write_conflicts_with_earlier_read(notebook):
     s = notebook({
         "A": "import pyarrow as pa, pyarrow.parquet as pq\n"
@@ -171,7 +169,6 @@ def test_native_file_write_conflicts_with_earlier_read(notebook):
             os.remove("audit_native.parquet")
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-7: only paths under the kernel's cwd are tracked")
 def test_file_outside_working_directory_is_tracked(notebook, tmp_path):
     p = str(tmp_path / "f.txt")
     s = notebook({"A": f"open({p!r}, 'w').write('one')",
@@ -350,3 +347,44 @@ def test_index_assignment_is_a_rows_write(notebook):
     s.run("B")
     assert ("rows", "df") in _locs(s, "B", "rows")
     assert not _locs(s, "B", "cols")
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: tracking-only file system by default (D-C)
+# ---------------------------------------------------------------------------
+
+def test_rejected_cell_file_write_is_undone(notebook, tmp_path):
+    keep = tmp_path / "keep.txt"
+    keep.write_text("before")
+    new = tmp_path / "new.txt"
+    s = notebook({"A": "x = 0",
+                  "B": f"open({str(keep)!r}, 'w').write('after')\n"
+                       f"open({str(new)!r}, 'w').write('new')\n"
+                       "x = x + 1"})          # NoReadAndWrite: rejected
+    s.run("A")
+    s.run("B")
+    assert rejected(s, "B")
+    assert keep.read_text() == "before"
+    assert not new.exists()
+
+
+def test_accepted_cell_writes_real_file(notebook, tmp_path):
+    p = tmp_path / "out.txt"
+    s = notebook({"A": f"open({str(p)!r}, 'w').write('hi')"})
+    s.run("A")
+    assert p.read_text() == "hi"          # not held in an overlay
+
+
+def test_joblib_and_matplotlib_smoke(notebook):
+    pytest.importorskip("joblib")
+    pytest.importorskip("matplotlib")
+    s = notebook({
+        "A": "from joblib import Parallel, delayed\n"
+             "r = Parallel(n_jobs=2)(delayed(abs)(-i) for i in range(4))",
+        "B": "import matplotlib\nmatplotlib.use('agg')\nimport matplotlib.pyplot as plt\n"
+             "fig = plt.figure(); plt.plot(r); plt.close(fig)\nprint(sum(r))",
+    })
+    s.run("A")
+    out = s.run("B")
+    assert not s.violations.get("A") and not s.violations.get("B"), s.violations
+    assert "6" in out

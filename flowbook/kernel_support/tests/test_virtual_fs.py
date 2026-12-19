@@ -1338,7 +1338,9 @@ class TestFullVFSReadOps:
         with open(path) as f:
             assert f.read() == "new!!"
 
-    def test_queries_outside_notebook_dir_not_tracked(self, vfs, tmpdir):
+    def test_queries_outside_notebook_dir_tracked(self, vfs, tmpdir):
+        """AUDIT-7: tracking is not limited to the notebook directory
+        (only the overlay is)."""
         nb_dir = os.path.join(tmpdir, "nb")
         os.mkdir(nb_dir)
         outside = os.path.join(tmpdir, "outside.txt")
@@ -1352,7 +1354,7 @@ class TestFullVFSReadOps:
         assert os.path.isfile(outside)
         os.listdir(tmpdir)
 
-        assert self._reads(vfs) == set()
+        assert {os.path.abspath(outside), os.path.abspath(str(tmpdir))} <= self._reads(vfs)
 
     def test_excluded_prefix_not_tracked(self, vfs, tmpdir):
         vfs.set_notebook_dir(tmpdir)
@@ -1479,8 +1481,8 @@ class TestNotebookDirFiltering:
         assert os.path.abspath(file_path) in vfs.get_write_paths()
         assert os.path.abspath(file_path) in vfs.get_read_paths()
 
-    def test_files_outside_notebook_dir_not_tracked(self, vfs, tmpdir):
-        """Files outside notebook dir should NOT be tracked."""
+    def test_files_outside_notebook_dir_tracked(self, vfs, tmpdir):
+        """AUDIT-7: files outside the notebook dir are notebook state too."""
         notebook_dir = os.path.join(tmpdir, "notebook")
         os.makedirs(notebook_dir)
         vfs.set_notebook_dir(notebook_dir)
@@ -1490,11 +1492,12 @@ class TestNotebookDirFiltering:
         vfs._track_write(outside_file)
         vfs._track_read(outside_file)
 
-        assert os.path.abspath(outside_file) not in vfs.get_write_paths()
-        assert os.path.abspath(outside_file) not in vfs.get_read_paths()
+        assert os.path.abspath(outside_file) in vfs.get_write_paths()
+        assert os.path.abspath(outside_file) in vfs.get_read_paths()
 
-    def test_temp_dir_files_not_tracked(self, vfs, tmpdir):
-        """Files in system temp dirs should NOT be tracked when notebook dir is set."""
+    def test_temp_dir_files(self, vfs, tmpdir):
+        """D-D: user files in the temp dir are tracked; FlowBook's and
+        libraries' own temp entries are not."""
         notebook_dir = os.path.join(tmpdir, "notebook")
         os.makedirs(notebook_dir)
         vfs.set_notebook_dir(notebook_dir)
@@ -1502,8 +1505,14 @@ class TestNotebookDirFiltering:
 
         temp_file = os.path.join(tempfile.gettempdir(), "library_temp.dat")
         vfs._track_write(temp_file)
+        infra = [os.path.join(tempfile.gettempdir(), d, "x.dat")
+                 for d in ("flowbook_vfs_abc", "joblib_memmapping_folder_1", "loky-1-x")]
+        for p in infra:
+            vfs._track_write(p)
 
-        assert os.path.abspath(temp_file) not in vfs.get_write_paths()
+        writes = vfs.get_write_paths()
+        assert os.path.abspath(temp_file) in writes
+        assert not {os.path.abspath(p) for p in infra} & writes
 
     def test_site_packages_not_tracked(self, vfs, tmpdir):
         """Files in site-packages should NOT be tracked when notebook dir is set."""
@@ -1517,8 +1526,8 @@ class TestNotebookDirFiltering:
 
         assert os.path.abspath(pkg_file) not in vfs.get_write_paths()
 
-    def test_cell_tracking_respects_notebook_dir(self, vfs, tmpdir):
-        """Per-cell tracking should also respect notebook dir filtering."""
+    def test_cell_tracking_outside_notebook_dir(self, vfs, tmpdir):
+        """Per-cell tracking covers paths outside the notebook dir (AUDIT-7)."""
         notebook_dir = os.path.join(tmpdir, "notebook")
         os.makedirs(notebook_dir)
         vfs.set_notebook_dir(notebook_dir)
@@ -1539,12 +1548,12 @@ class TestNotebookDirFiltering:
 
         tracking = vfs.get_cell_file_tracking()
         assert os.path.abspath(inside_write) in tracking.file_writes
-        assert os.path.abspath(outside) not in tracking.file_writes
+        assert os.path.abspath(outside) in tracking.file_writes
         assert os.path.abspath(inside_read) in tracking.file_reads_before_writes
-        assert os.path.abspath(outside) not in tracking.file_reads_before_writes
+        assert os.path.abspath(outside) in tracking.file_reads_before_writes
 
-    def test_patched_open_respects_notebook_dir(self, vfs, tmpdir):
-        """Patched open() should only track files under notebook dir."""
+    def test_patched_open_outside_notebook_dir(self, vfs, tmpdir):
+        """Patched open() tracks files outside the notebook dir (AUDIT-7)."""
         notebook_dir = os.path.join(tmpdir, "notebook")
         outside_dir = os.path.join(tmpdir, "outside")
         os.makedirs(notebook_dir)
@@ -1565,7 +1574,7 @@ class TestNotebookDirFiltering:
 
         writes = vfs.get_write_paths()
         assert os.path.abspath(inside_file) in writes
-        assert os.path.abspath(outside_file) not in writes
+        assert os.path.abspath(outside_file) in writes
 
 
 class TestExcludedPrefixes:
@@ -2371,3 +2380,55 @@ class TestLowLevelFDTrackingOnly:
         os.close(fd)
         vfs.disable()
         assert len(vfs._fd_to_path) == 0
+
+
+class TestUndoLog:
+    """Tracking-only mode undoes a rejected cell's file writes (D-C)."""
+
+    def test_undo_restores_modified_and_removes_created(self, vfs, tmpdir):
+        vfs.set_notebook_dir(tmpdir)
+        existing = os.path.join(tmpdir, "existing.txt")
+        with open(existing, "w") as f:
+            f.write("before")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+
+        with open(existing, "w") as f:
+            f.write("after")
+        created = os.path.join(tmpdir, "sub", "created.txt")
+        os.makedirs(os.path.dirname(created))
+        with open(created, "w") as f:
+            f.write("new")
+        os.remove(existing)
+        vfs.get_cell_file_tracking()
+        vfs.undo_cell_writes()
+
+        with open(existing) as f:
+            assert f.read() == "before"
+        assert not os.path.exists(created)
+        assert not os.path.exists(os.path.dirname(created))
+
+    def test_undo_backups_are_not_tracked(self, vfs, tmpdir):
+        vfs.set_notebook_dir(tmpdir)
+        p = os.path.join(tmpdir, "f.txt")
+        with open(p, "w") as f:
+            f.write("x")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        with open(p, "w") as f:
+            f.write("y")
+        t = vfs.get_cell_file_tracking()
+        assert t.file_writes == {os.path.abspath(p)}
+        assert t.file_reads_before_writes == set()
+
+    def test_next_cell_discards_undo_log(self, vfs, tmpdir):
+        vfs.set_notebook_dir(tmpdir)
+        p = os.path.join(tmpdir, "f.txt")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        with open(p, "w") as f:
+            f.write("y")
+        vfs.get_cell_file_tracking()
+        vfs.reset_cell_tracking()       # the cell was accepted; next cell
+        vfs.undo_cell_writes()
+        assert os.path.exists(p)

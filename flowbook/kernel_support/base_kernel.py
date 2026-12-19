@@ -52,13 +52,16 @@ class BaseFlowbookKernel(IPythonKernel):
         self._vfs = VirtualFileSystem()
         # Only track files under the notebook's working directory
         self._vfs.set_notebook_dir(os.getcwd())
-        # Full VFS mode by default (writes go to overlay, preserving real FS)
-        # Opt out via FLOWBOOK_NO_VIRTUAL_FS=1 or FLOWBOOK_VIRTUAL_FS=0
-        if os.environ.get("FLOWBOOK_NO_VIRTUAL_FS", "0") == "1" or \
-                os.environ.get("FLOWBOOK_VIRTUAL_FS") == "0":
-            self._vfs.enable_tracking_only()
-        else:
+        # Tracking-only by default (decision D-C): files are written where the
+        # code says, every read/write is recorded, and a rejected cell's file
+        # writes are undone from an undo log. FLOWBOOK_VIRTUAL_FS=1 (or
+        # %virtual_fs on) selects the full overlay, where writes are held
+        # until %commit_files.
+        if os.environ.get("FLOWBOOK_VIRTUAL_FS") == "1" and \
+                os.environ.get("FLOWBOOK_NO_VIRTUAL_FS", "0") != "1":
             self._vfs.enable()
+        else:
+            self._vfs.enable_tracking_only()
 
         # Unified checkpointing (memory + files) - always enabled
         self._checkpoints = Checkpoints()
@@ -296,9 +299,16 @@ class BaseFlowbookKernel(IPythonKernel):
             if (self._vfs.enabled or self._vfs.tracking_only)
             else None
         )
+        if current_write_paths and self._vfs.tracking_only:
+            # The undo log restores these exactly; no "cannot roll back" warning
+            current_write_paths = current_write_paths - self._vfs.undo_paths()
         self._checkpoints.restore(
             checkpoint_name,
             self.shell.user_ns,
             vfs=self._vfs if self._vfs.enabled else None,
             current_write_paths=current_write_paths,
         )
+        if self._vfs.tracking_only:
+            # Files the rejected cell wrote go back to their state before it
+            # ran: created files are removed, changed ones restored (D-C)
+            self._vfs.undo_cell_writes()

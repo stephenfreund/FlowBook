@@ -795,6 +795,7 @@ How kernel events that the formal model does not name map onto it:
 | `NameError` for a name no cell above writes | Reported as a WriteBeforeRead violation (paper Fig. 3.2) | `_report_undefined_name()` |
 | Empty, comment-only, state-free magic, `%diagnostic` | [Inst-Run] with R = W = ∅ (ForwardStale and BackwardStale for the dropped writes) | `record_empty_execution()` |
 | Configuration magic only (`%matplotlib agg`, `%config …`, `%load_ext …`) | [Inst-Run] with R = ∅, W = {Var('%name')}; every other cell reads every `Var('%…')` written in the notebook | `record_empty_execution(writes=…)`, `_config_magic_writes()`, `_config_locations()` |
+| File reads and writes | `File(p)` for every path outside infrastructure (not only the notebook directory), including native-code I/O; a rejected or failing cell's file writes are undone from an undo log (tracking-only mode, the default) or discarded with the overlay (full mode) | `virtual_fs.py` (`_should_track_path`, `undo_cell_writes`), `native_io.py`, `base_kernel._restore_checkpoint` |
 | `%%bash`/`%%sh`/`%%script`/`%%system` cell | Outside the guarantees (same warning as `!`); W ∋ File(\*) | `_SHELL_CELL_MAGIC` in `flowbook_kernel.py` |
 | Inspector magics (`%who`, `%whos`, `%pinfo`, …) | Tracked like code: they read the variables they show | `_STATE_FREE_MAGICS` no longer lists them |
 | Code run without a cell id (console, debugger, inspector) | An anonymous cell above every cell, with no R, W or output: every executed cell whose R or W conflicts with its writes becomes STALE | `check_anonymous()` |
