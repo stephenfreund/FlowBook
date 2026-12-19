@@ -61,7 +61,7 @@ dependencies = [
 dynamic = ["version", "description", "authors", "urls", "keywords"]
 
 [project.optional-dependencies]
-mcp = ["jupyter-collaboration", "mcp"]
+mcp = ["jupyter-collaboration", "mcp>=1.2,<2"]  # mcp 2.x removed mcp.server.fastmcp
 nbi = ["notebook-intelligence"]
 
 [project.scripts]
@@ -131,6 +131,9 @@ before-build-python = ["jlpm clean:all"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
+markers = [
+    "serial: needs the machine to itself (multi-GB frames or timing-sensitive kernel I/O); run without xdist: pytest -m serial",
+]
 
 [tool.check-wheel-contents]
 ignore = ["W002"]

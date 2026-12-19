@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: ['*']
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -41,9 +42,12 @@ jobs:
       - name: Build TypeScript
         run: jlpm run build:lib
 
+      - name: Frontend tests (jest)
+        run: jlpm test
+
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -66,7 +70,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install hatchling hatch-nodejs-version hatch-jupyter-builder editables "jupyterlab>=4.0.0,<5"
+          python -m pip install hatchling hatch-nodejs-version hatch-jupyter-builder editables "jupyterlab>=4.0.0,<5" pytest-xdist
 
       - name: Install Node dependencies
         run: jlpm install --no-immutable
@@ -76,17 +80,20 @@ jobs:
           set -x
           # The jupyter-builder hook is enabled by default (HATCH_BUILD_HOOKS_ENABLE does not turn it off),
           # so this builds the labextension for real; the checks below verify it.
-          pip install -e "." --no-build-isolation
+          pip install -e ".[mcp]" --no-build-isolation
           jupyter labextension list
           jupyter labextension list 2>&1 | grep -ie "flowbook.*OK"
           jupyter server extension list
           jupyter server extension list 2>&1 | grep -ie "flowbook.*OK"
 
-      - name: Run litmus tests
-        run: pytest flowbook/kernel/tests/test_litmus.py -v
+      # The whole Python suite: unit, real-kernel (conformance and paper-audit), MCP. The paper-audit
+      # regression tests are strict xfails, so a fix that lands without removing its marker fails here.
+      - name: Run Python tests
+        run: pytest flowbook -n auto -m "not serial" -p no:cacheprovider
 
-      - name: Run paper example tests
-        run: pytest flowbook/kernel/tests/test_paper_examples.py -v
+      # Tests that need the machine to themselves (multi-GB frames, large kernel output).
+      - name: Run serial Python tests
+        run: pytest flowbook -m serial -p no:cacheprovider
 
       - name: Verify flowbook CLI
         run: flowbook -h

@@ -54,19 +54,45 @@ class Session:
         self.violations = {}                  # cell_id -> violations of last run
         self.stale = None                     # last reported stale cells
         self.write_locs = {}
-        km = KernelManager(kernel_name="flowbook_kernel")
-        km.kernel_spec.argv[0] = sys.executable
-        km.client_class = "flowbook.kernel.flowbook_client.FlowbookKernelClient"
-        km.start_kernel(env={**os.environ, "PYDEVD_DISABLE_FILE_VALIDATION": "1"})
-        kc = km.client()
-        kc.start_channels()
-        kc.wait_for_ready(timeout=TIMEOUT)
+        # jupyter_client picks free ports, then the kernel binds them: under
+        # pytest-xdist another worker can grab one in between. Retry on that.
+        for attempt in range(3):
+            km = KernelManager(kernel_name="flowbook_kernel")
+            km.kernel_spec.argv[0] = sys.executable
+            km.client_class = "flowbook.kernel.flowbook_client.FlowbookKernelClient"
+            km.start_kernel(env={**os.environ, "PYDEVD_DISABLE_FILE_VALIDATION": "1"})
+            kc = km.client()
+            kc.start_channels()
+            try:
+                kc.wait_for_ready(timeout=TIMEOUT)
+                break
+            except RuntimeError:
+                kc.stop_channels()
+                km.shutdown_kernel(now=True)
+                if attempt == 2:
+                    raise
         assert isinstance(kc, FlowbookKernelClient)
         self.km, self.kc = km, kc
 
-    def close(self):
+    def close(self, graceful=False):
+        """Stop the kernel. ``graceful=True`` sends a shutdown_request, so the
+        kernel's ``do_shutdown`` runs (timings flush, VFS teardown)."""
         self.kc.stop_channels()
-        self.km.shutdown_kernel(now=True)
+        self.km.shutdown_kernel(now=not graceful)
+
+    def set_order(self, order):
+        """Reorder/delete cells: cells not in ``order`` are dropped (as a
+        frontend delete), and ``self.cells`` is rebuilt in document order."""
+        order = list(order)
+        for cid in list(self.cells):
+            if cid not in order:
+                del self.cells[cid]
+                self.outputs.pop(cid, None)
+                self.violations.pop(cid, None)
+        self.cells = {cid: self.cells[cid] for cid in order}
+        self.order = order
+        self.kc.set_cell_order(self.order)
+        self._drain()
 
     def run(self, cid, source=None):
         """Execute cell ``cid`` (optionally after editing it to ``source``)."""
@@ -111,7 +137,7 @@ class Session:
             pass
 
     def all_clean(self):
-        return self.stale == [] and set(self.outputs) == set(self.order)
+        return self.stale == [] and set(self.order) <= set(self.outputs)
 
 
 @pytest.fixture
@@ -128,18 +154,21 @@ def notebook():
         s.close()
 
 
-def fresh_outputs(make, cells):
-    s = make(cells)
+def fresh_outputs(make, cells, order=None):
+    """Outputs of a fresh top-to-bottom run, in ``order`` (default: dict order)."""
+    order = list(cells) if order is None else list(order)
+    s = make({cid: cells[cid] for cid in order})
     for cid in s.order:
         s.run(cid)
     return s.outputs
 
 
 def assert_output_consistent(make, s):
-    """The guarantee: all clean => outputs equal a fresh top-to-bottom run."""
+    """The guarantee: all clean => outputs equal a fresh top-to-bottom run
+    of the notebook in its current document order (``s.order``)."""
     assert s.all_clean(), f"not all clean: stale={s.stale}"
-    fresh = fresh_outputs(make, s.cells)
-    assert s.outputs == fresh
+    fresh = fresh_outputs(make, s.cells, s.order)
+    assert {k: s.outputs[k] for k in s.order} == fresh
 
 
 def rejected(s, cid):

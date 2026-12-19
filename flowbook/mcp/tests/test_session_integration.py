@@ -288,6 +288,7 @@ class TestRefactoringToolsOverKernelController:
             session.close()
 
 
+@pytest.mark.serial  # large kernel output; times out under parallel load
 class TestLargeOutputTruncationAndPaging:
     """run_cell shows a head+tail preview with an obvious banner for big output;
     get_cell_output pages the full untruncated text. Exercises the real kernel."""

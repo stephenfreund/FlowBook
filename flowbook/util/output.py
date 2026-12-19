@@ -21,6 +21,53 @@ from typing import List, Optional, Tuple, TypedDict
 Timing = TypedDict("Timing", {"key": str, "duration": float})
 Timings = List[Timing]
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows: no advisory locking; concurrent writers may still race
+    _fcntl = None
+
+
+def _merge_timings_into_file(path: str, timings: Timings) -> None:
+    """Append ``timings`` to the JSON list in ``path`` (created if missing).
+
+    Several processes (pytest-xdist workers, the two kernels of a compare run)
+    may share one timings file, so the read-merge-write holds an exclusive
+    lock on the file itself; unlocked, concurrent writers interleaved and left
+    invalid JSON ("Extra data").
+
+    Uses io.open, not builtins.open: inside a FlowBook kernel the VFS patches
+    builtins.open, and the timings must reach the real filesystem rather than
+    the overlay, without being recorded as a file write of the running cell.
+    """
+    try:
+        f = io.open(path, "a+")
+    except OSError as e:
+        log(f"Warning: could not open timings file {path}: {e}")
+        return
+    with f:
+        if _fcntl is not None:
+            _fcntl.flock(f.fileno(), _fcntl.LOCK_EX)
+        try:
+            f.seek(0)
+            text = f.read()
+            merged: Timings = []
+            if text.strip():
+                try:
+                    merged = json.loads(text)
+                    log(f"Output timer data loaded from {path}")
+                except json.JSONDecodeError as e:
+                    log(f"Warning: could not load timings file {path}: {e}")
+                    merged = []
+            merged.extend(timings)
+            f.seek(0)
+            f.truncate()
+            json.dump(merged, f, indent=2)
+            f.flush()
+            log(f"Output timer data saved to {path} ({len(timings)} new entries)")
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(f.fileno(), _fcntl.LOCK_UN)
+
 
 class Output:
     def __init__(self, *, timings_file: str | None = None):
@@ -62,25 +109,8 @@ class Output:
             return
         self._timings_flushed = True
 
-        timings = self.timings
-        if timings:
-            # Use io.open to bypass VFS patched builtins.open so timings
-            # are always written to the real filesystem, not the overlay.
-            try:
-                with io.open(self.timings_file) as f:
-                    saved_timings: Timings = json.load(f)
-                log(f"Output timer data loaded from {self.timings_file}")
-                saved_timings.extend(timings)
-                timings = saved_timings
-                log(f"Output timer data extended by {len(self.timings)} entries")
-            except FileNotFoundError:
-                pass
-            except (json.JSONDecodeError, OSError) as e:
-                log(f"Warning: could not load timings file {self.timings_file}: {e}")
-
-            with io.open(self.timings_file, "w") as f:
-                json.dump(timings, f, indent=2)
-            log(f"Output timer data saved to {self.timings_file}")
+        if self.timings:
+            _merge_timings_into_file(self.timings_file, self.timings)
 
     def add_timing(self, key: str, duration: float):
         with self.lock:

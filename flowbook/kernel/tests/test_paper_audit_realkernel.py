@@ -32,16 +32,7 @@ def _sync(s):
 
 
 def _set_order(s, order):
-    s.order = list(order)
-    for cid in list(s.cells):
-        if cid not in s.order:
-            del s.cells[cid]
-            s.outputs.pop(cid, None)
-    # Keep s.cells in document order: assert_output_consistent's fresh run
-    # executes the cells in dict order.
-    s.cells = {cid: s.cells[cid] for cid in s.order}
-    s.kc.set_cell_order(s.order)
-    s._drain()
+    s.set_order(order)
 
 
 # ---------------------------------------------------------------------------

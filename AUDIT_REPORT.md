@@ -22,7 +22,7 @@ cells clean but a different output is labeled **SOUNDNESS** below.
 | Bookkeeping / UI shows the wrong stale set | AUDIT-9, 10, 11, 23; F4, F5 |
 | False positive: valid cell rejected | AUDIT-8, 17, 18, 19; T3 |
 | Data corruption of the user's live objects | AUDIT-16 |
-| Divergence from the paper's definitions (not unsound) | AUDIT-12, 24; T2 |
+| Divergence from the paper's definitions (not unsound) | AUDIT-12, 24, 25; T2 |
 | Documentation, tests, packaging, CI | D1–D9 |
 | Spec docs vs. supplement and code (§9) | FD-1–FD-10, FC-1–FC-11, CR-1–CR-8 |
 
@@ -162,6 +162,18 @@ rejected, `df.at` writes are rejected, and delete triggers forward staleness.
   `NoReadAboveWrite` / `NoWriteBelowRead` vs `write_before_read` / `no_read_before_write` /
   `no_write_after_read`). Users and reviewers see the code names in violation messages, and the Lean files
   and the primer use the code names. See D2.
+
+### AUDIT-25 — A read of a never-defined name has no WriteAboveRead report (UI, not unsound)
+- **Paper:** Fig. 3.2 runs `df.head()` before the cell that defines `df` and shows
+  "✗ df not written by cell above".
+- **Code:** the cell raises a plain `NameError`. No metadata or violation is sent, and the cell stays STALE.
+  The guarantee holds (the cell never becomes clean), but the user sees a Python error, not the predicate
+  that the figure shows. WriteAboveRead is reported only when the name already exists in the namespace
+  (and see AUDIT-2 for the cases where it does not fire even then).
+- **Fix:** on `NameError` for a name in no cell's write set, emit a `write_before_read` violation, or
+  change Fig. 3.2 to show the error the user actually sees.
+- **Tests:** `test_figure3_2_write_above_read_reported` (xfail) and
+  `test_figure3_2_unwritten_read_leaves_cell_stale` (passes) in `test_paper_examples_realkernel.py`.
 
 ## 2. Kernel execution and rollback (`flowbook/kernel/flowbook_kernel.py`, `notebook_state.py`)
 
@@ -433,8 +445,10 @@ Minor: `_process_diagnostic_magic` (`flowbook_kernel.py:1794`) also matches `%di
     `Session` harness.
   - The existing `assert_output_consistent` helper runs the fresh notebook in *dict insertion order*, not
     `s.order`, so it cannot test reorderings. The audit tests work around this.
-- **D5 — CI runs only `test_litmus.py` and `test_paper_examples.py`** (`.github/workflows/build.yml`). The
-  ~4,400 other Python tests, the real-kernel conformance suite and Jest are not run in CI.
+- **D5 — CI's `test` job runs only `test_litmus.py` and `test_paper_examples.py`**
+  (`.github/workflows/build.yml`). The `pandas-versions` job runs about 16 more files on pandas 2.2.3, 3 and
+  4-nightly. The rest of the ~4,400 Python tests, the real-kernel conformance and audit suites, the MCP tests
+  and Jest are not run in CI. *(Correction: an earlier draft said CI runs only two files.)*
 - **D6 — The `mcp` extra is unpinned.** With `mcp` 2.x, `from mcp.server.fastmcp import FastMCP` fails, and 5 MCP
   test modules error at import. Pin `mcp<2` (or port the code).
 - **D7 — The full suite has flaky timing tests.**

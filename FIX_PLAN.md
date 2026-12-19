@@ -36,6 +36,17 @@ Size key: **S** < ½ day · **M** ½–2 days · **L** > 2 days.
 | D7 | Move timing-sensitive tests (`test_cudf_checkpoint_inflation.py`, the MCP truncation/paging test) to a separate, non-blocking `perf` CI job; they remain tests, run serially. Make the timing file per-process (`flowbook-times.<pid>.json`), or write it only when `FLOWBOOK_TIMINGS_FILE` is set, so concurrent kernels can't corrupt it. | S |
 | D4 | Add a `Session` option for a graceful shutdown (`shutdown_kernel(now=False)`) and make `assert_output_consistent` run the fresh notebook in `s.order`, not dict order. Port the paper-figure tests in `test_paper_examples.py` to the real-kernel `Session` harness, so they stop relying on hand-written tracking. | M |
 
+**Status: done** (branch `audit-fixes`).
+- D5: the `test` job runs `pytest flowbook -n auto -m "not serial"` and then `-m serial`; the lint job runs
+  `jlpm test`; `workflow_dispatch` added. Locally: 4538 passed, 77 xfailed; serial: 5 passed.
+- D6: `mcp>=1.2,<2`.
+- D7: a `serial` pytest marker instead of a separate job (the two memory/load-sensitive classes). The
+  timings file stays shared, but each write is a locked read-merge-write (`fcntl.flock`), so concurrent
+  kernels keep valid JSON and every entry (`flowbook/util/tests/test_timings_file.py`).
+- D4: `Session.close(graceful=True)`, `Session.set_order`, document-order fresh runs, a retry on the
+  kernel-port race under xdist, and `test_paper_examples_realkernel.py` (Figs. 1–4 on a real kernel).
+  Porting found AUDIT-25 (step 1.13).
+
 ## Phase 1 — Core analysis: make the enforcer match the verified model
 
 These are small, local changes in `reproducibility_enforcer.py` / `notebook_state.py` with fast unit tests
@@ -56,6 +67,7 @@ These are small, local changes in `reproducibility_enforcer.py` / `notebook_stat
 | 1.10 | AUDIT-20 | On **every** execute, compare the stored AST fingerprint with the source being executed. If they differ, apply `[Inst-Edit]` before running. On the error path, mark the cell STALE. This also makes F1–F3 and non-FlowBook clients harmless to soundness. | M |
 | 1.11 | AUDIT-6 | Executions without a `cell_id` (console, debugger, variable inspector): treat them as an anonymous cell **above** all cells. Run the checks, and mark every cell whose `R`/`W` conflicts with its writes STALE; record no `R`/`W` for it. Read-only evaluations (inspector) then cost nothing. | M |
 | 1.12 | AUDIT-24 | Make `continue_after_violation` leave an accepted violating cell **STALE**, with reason `ACCEPTED_VIOLATION`, instead of CLEAN. Fix the docstring, which says enabled is the default when the default is off. Log a notice when a cell absent from the order is recorded without checks. | S |
+| 1.13 | AUDIT-25 | When a cell raises `NameError` for a name that no cell writes, send a `write_before_read` violation naming it (Fig. 3.2). The cell stays STALE as today. | S |
 
 **Exit criteria.**
 - All AUDIT-1/2/3/5/6/9/10/12/20/21 tests pass.
@@ -204,7 +216,8 @@ Phases 1, 2 and 5 can proceed in parallel once Phase 0 is in.
 | AUDIT-9 | 1.1 | AUDIT-21 | 1.9 | T9 | 3.10 |
 | AUDIT-10 | 1.2 | AUDIT-22 | 5.6 | T10 | 2.3 |
 | AUDIT-11 | 2.6 | AUDIT-23 | 5.5 | F1–F5 | 5.1–5.4 |
-| AUDIT-12 | 1.8 | AUDIT-24 | 1.12, 6.9 | P1 | 5.7 |
+| AUDIT-12 | 1.8 | AUDIT-24 | 1.12, 6.9 | AUDIT-25 | 1.13 |
+| P1 | 5.7 | | | | |
 | D1 | 6.6 | D2 | 6.1 | D3 | 6.7 |
 | D4 | Phase 0 | D5 | Phase 0 | D6 | Phase 0 |
 | D7 | Phase 0 | D8 | 4.3, 6.9 | D9 | 6.10 |
