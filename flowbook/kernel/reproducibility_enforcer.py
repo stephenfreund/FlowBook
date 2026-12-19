@@ -1282,7 +1282,8 @@ class ReproducibilityEnforcer:
         # Ref: FORMAL_DEVELOPMENT.md §3.4, line 214
         #
         # IMPORTANT: When continue_on_violation=True, predicate violations
-        # are ACCEPTED and the cell stays CLEAN.
+        # are ACCEPTED (the run is kept), but the cell is STALE, never CLEAN
+        # (reason ACCEPTED_VIOLATION).
         # ================================================================
         # Collect staleness reasons for this cell
         # Only add predicate violation reasons if NOT continuing (i.e., they will be rejected)

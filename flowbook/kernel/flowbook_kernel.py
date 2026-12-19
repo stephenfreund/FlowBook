@@ -1799,7 +1799,7 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
                     # Handle formal predicate violations
                     # When continue_after_violation=False: rollback and return error (rejected)
-                    # When continue_after_violation=True: continue, cell stays CLEAN (accepted)
+                    # When continue_after_violation=True: keep the run; the cell is STALE, never CLEAN
                     if sdc_result and sdc_result.has_errors():
                         if not self._continue_after_violation:
                             # Modules are not checkpointed, so undo the imports
