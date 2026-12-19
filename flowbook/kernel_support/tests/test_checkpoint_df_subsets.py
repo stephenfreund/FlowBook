@@ -333,8 +333,8 @@ class TestDefault:
 
     @staticmethod
     def _namespace():
-        df = pd.DataFrame({"a": np.arange(1000), "b": np.arange(1000) * 0.5})
-        return {"df": df, "head": df[:600].copy()}
+        df = pd.DataFrame({"a": np.arange(10_000), "b": np.arange(10_000) * 0.5})
+        return {"df": df, "head": df[:6000].copy()}
 
     def test_off_by_default_and_switchable(self):
         cp = MemoryCheckpoints()

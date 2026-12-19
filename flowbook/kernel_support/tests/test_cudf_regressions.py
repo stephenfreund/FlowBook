@@ -274,9 +274,10 @@ def test_proxy_column_tracking_when_cudf_pandas_installed_after_tracker():
 _SUBSET_SCRIPT = textwrap.dedent(
     """
     import json
+    import sys
     # cudf.pandas before FlowBook (e.g. a kernel started under
     # `python -m cudf.pandas`): proxies are then seen as DataFrames and the
-    # subset detector stores `test` as a relation to `train`.
+    # subset detector, when it is on, stores `test` as a relation to `train`.
     import cudf.pandas
     cudf.pandas.install()
     import numpy as np
@@ -286,7 +287,9 @@ _SUBSET_SCRIPT = textwrap.dedent(
     def diff_keys(mutate):
         ns = {"train": pd.DataFrame({"a": np.arange(20000) % 7, "b": np.random.rand(20000)})}
         ns["test"] = ns["train"].iloc[:5000].copy()
-        checkpoints = MemoryCheckpoints(sanity_check=False, warn_classes=False)
+        checkpoints = MemoryCheckpoints(
+            sanity_check=False, warn_classes=False, optimize_df_subsets=sys.argv[1] == "on"
+        )
         checkpoints.save("pre", ns, max_size_mb=None)
         relations = [r.child_var for r in checkpoints.get("pre")._df_subset_relations]
         if mutate:
@@ -304,12 +307,13 @@ _SUBSET_SCRIPT = textwrap.dedent(
 )
 
 
-def test_row_subset_checkpointed_and_mutation_detected():
-    """A proxy row subset is rebuilt from its checkpoint relation."""
+@pytest.mark.parametrize("subsets", ["on", "off"])
+def test_row_subset_checkpointed_and_mutation_detected(subsets):
+    """A proxy row subset is checkpointed, as a relation or in full, and its mutation seen."""
     import json
 
     result = subprocess.run(
-        [sys.executable, "-c", _SUBSET_SCRIPT],
+        [sys.executable, "-c", _SUBSET_SCRIPT, subsets],
         capture_output=True,
         text=True,
         timeout=300,
@@ -318,7 +322,7 @@ def test_row_subset_checkpointed_and_mutation_detected():
     assert result.returncode == 0, result.stderr[-3000:]
     result_line = [l for l in result.stdout.splitlines() if l.startswith("RESULT ")][-1]
     data = json.loads(result_line[len("RESULT "):])
-    assert data["noop"]["relations"] == ["test"]
+    assert data["noop"]["relations"] == (["test"] if subsets == "on" else [])
     assert data["noop"]["changed"] == []
     assert data["mutated"]["changed"] == ["test"]
     assert not data["mutated"]["test_was_added"]
