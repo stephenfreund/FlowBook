@@ -1184,6 +1184,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
         When enabled, the checkpoint system detects DataFrames that are row-subsets
         of other DataFrames and stores only indices instead of full copies.
+        Off by default: copy-on-write already shares unchanged data, and detection
+        compares every value before each cell.
 
         Usage:
             %df_subset_checkpoints on      - Enable optimization

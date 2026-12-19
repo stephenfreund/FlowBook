@@ -23,11 +23,11 @@ from flowbook.kernel_support.memory_checkpoint import MemoryCheckpoints
 class TestBasicSubsetOptimization:
     """Test basic save/restore with DataFrame subset optimization."""
 
-    def test_optimization_enabled_by_default(self):
-        """Test that optimization is enabled by default."""
+    def test_optimization_disabled_by_default(self):
+        """Test that optimization is off by default."""
         cp = MemoryCheckpoints()
         status = cp.get_df_subset_optimization_status()
-        assert status["enabled"] is True
+        assert status["enabled"] is False
 
     def test_disable_optimization(self):
         """Test disabling optimization."""
@@ -326,6 +326,38 @@ class TestOptimizationDisabled:
             user_ns["df_filtered"].reset_index(drop=True),
             original_filtered.reset_index(drop=True),
         )
+
+
+class TestDefault:
+    """Subset optimization is off unless asked for."""
+
+    @staticmethod
+    def _namespace():
+        df = pd.DataFrame({"a": np.arange(1000), "b": np.arange(1000) * 0.5})
+        return {"df": df, "head": df[:600].copy()}
+
+    def test_off_by_default_and_switchable(self):
+        cp = MemoryCheckpoints()
+        ns = self._namespace()
+        cp.save("default", ns)
+        assert cp.get("default")._df_subset_relations == []
+        assert set(cp.get("default").user_ns) == {"df", "head"}
+
+        cp.set_df_subset_optimization(True)
+        cp.save("on", ns)
+        assert [r.child_var for r in cp.get("on")._df_subset_relations] == ["head"]
+
+    def test_default_checkpoint_shares_data_and_restores(self):
+        cp = MemoryCheckpoints()
+        ns = self._namespace()
+        cp.save("pre", ns)
+        # copy-on-write: the checkpoint holds no second copy of unchanged data
+        assert np.shares_memory(
+            cp.get("pre").user_ns["head"]["b"].values, ns["head"]["b"].values
+        )
+        ns["head"].loc[0, "b"] = -1.0
+        cp.restore("pre", ns)
+        assert ns["head"].loc[0, "b"] == 0.0
 
 
 class TestEdgeCases:
