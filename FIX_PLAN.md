@@ -1,0 +1,216 @@
+# Plan: fixing the issues in `AUDIT_REPORT.md`
+
+This plan covers every issue ID in the report: AUDIT-1–24, T1–T10, F1–F5, P1, D1–D9, FD-1–10, FC-1–11 and CR-1–8.
+Duplicates are folded in: T11 = AUDIT-19, T12 = AUDIT-9. It is a plan only. No product code has been changed.
+
+## Ground rules
+
+- **Branch.** Do the work on a new branch, `audit-fixes`, cut from `submission-v3`. Merge the `paper-audit` tests
+  into it first. Land one phase at a time, one commit (or PR) per issue.
+- **Tests come first, and already exist.** Every bug has a strict-xfail (Python) or `it.failing` (Jest)
+  regression test on `paper-audit`. A fix is done when its test XPASSes and the marker is removed in the same
+  commit. Strict xfail makes forgetting this a failure.
+- **Existing tests that encode the current behavior** must be updated deliberately in the same commit, with the
+  reason in the commit message, never deleted silently. Expected hot spots:
+  - about 47 test files mention moves (AUDIT-1);
+  - 20 files contain `.loc`/`.iloc` writes (AUDIT-4);
+  - `ambient` WriteBeforeRead tests (AUDIT-2);
+  - `infer_dtype` conversion tests (AUDIT-16/17);
+  - one VFS scope test (AUDIT-7);
+  - the provenance tests (AUDIT-19).
+- **Spec sync.** Per `CLAUDE.md`, every phase updates `FORMAL_DEVELOPMENT.md` (and `CONFLICT_RELATION.md` where
+  relevant) in the same commit. Phase 6 is the cleanup pass, not the first time the docs are touched.
+- **Measure impact.** After Phases 1, 3 and 4, rerun the real-kernel suites. After Phase 3, rerun FlowBookEval
+  step A, because those fixes can change which cells get flagged (see Phase 7).
+
+Size key: **S** < ½ day · **M** ½–2 days · **L** > 2 days.
+
+---
+
+## Phase 0 — Infrastructure (do first; everything else depends on it)
+
+| Item | Change | Size |
+|---|---|---|
+| D5 | CI: run the full `pytest flowbook -n auto`, the real-kernel suites (`test_conformance_realkernel.py`, `test_paper_audit_*.py`) and `jlpm test` on every push. Today only `test_litmus.py` and `test_paper_examples.py` run. | S |
+| D6 | Pin `mcp>=1.x,<2` in `pyproject.toml` (or port to the 2.x API). | S |
+| D7 | Move timing-sensitive tests (`test_cudf_checkpoint_inflation.py`, the MCP truncation/paging test) to a separate, non-blocking `perf` CI job; they remain tests, run serially. Make the timing file per-process (`flowbook-times.<pid>.json`), or write it only when `FLOWBOOK_TIMINGS_FILE` is set, so concurrent kernels can't corrupt it. | S |
+| D4 | Add a `Session` option for a graceful shutdown (`shutdown_kernel(now=False)`) and make `assert_output_consistent` run the fresh notebook in `s.order`, not dict order. Port the paper-figure tests in `test_paper_examples.py` to the real-kernel `Session` harness, so they stop relying on hand-written tracking. | M |
+
+## Phase 1 — Core analysis: make the enforcer match the verified model
+
+These are small, local changes in `reproducibility_enforcer.py` / `notebook_state.py` with fast unit tests
+(`test_paper_audit_unit.py`). Order matters: AUDIT-9 and AUDIT-10 first (no behavior risk), then the shared
+"covers" helper, which three fixes need.
+
+| # | Issue | Change | Size |
+|---|---|---|---|
+| 1.1 | AUDIT-9 | `snapshot_cell_state` stores a **copy**: `CellStatus(is_clean, set(reasons))` plus the fingerprint. Restore re-installs the copy. | S |
+| 1.2 | AUDIT-10 | After a rejection plus rollback, send `self._enforcer.get_stale_cells()` as `stale_cells` (`flowbook_kernel.py:2051-2066`), never the empty result list. | S |
+| 1.3 | AUDIT-5, FC-11 | `_check_forward_contamination` / `_writes_of`: use stored `W_j` **∪** diff-derived writes, never the diff alone. | S |
+| 1.4 | — | New helper in `locations.py`: `write_covers(w, r)`. It holds when `w` conflicts with `r` under ▷, **or** `w = Var(x)` and `r` is a `Col`/`Cols`/`Rows` location whose qualifier is the object `x` was bound to (match by `loc_id`, falling back to `var_name`). Same thing for writes: `write_covers_write`. Unit-test it against the matrices. Mirror it in TS only if the frontend needs it (it does not today). | S |
+| 1.5 | AUDIT-3, FC-2, CR-7 | Dropped-write BackwardStale: find LastWriter with `write_covers_write`. This is what the spec already describes (`last_writer_for`, variable level). Make `_handle_deletions` and the rerun path share one function, so delete and rerun can't drift apart again. | M |
+| 1.6 | AUDIT-2, FC-3, FD-3 | WriteAboveRead over **typed** locations: every `r ∈ R_i` must be covered by some `W_j`, `j < i` (use 1.4, so a `Col` read is covered by the `Var` write that created the frame). Replace the "present in namespace" exemption with an explicit **ambient set**: names in the user namespace right after kernel startup (IPython's `In`, `Out`, `get_ipython`, `exit`, startup-file names), plus anything added via `%flowbook_ambient name`. | M |
+| 1.7 | AUDIT-1, FC-1 | MOVE = DELETE then INSERT. In `set_cell_order`, compute the moved set as the cells not in the longest common subsequence of old and new orders. For each moved cell, run the shared delete routine (1.5), then insert it as a fresh STALE cell with `R = W = ∅`. Delete `_handle_moves`'s crossed-cell heuristic. A more precise move rule is possible later, but only with a proof. | M |
+| 1.8 | AUDIT-12, FD-2 | NoWriteBelowRead: check against **all** earlier executed cells, not only clean ones (`_check_backward_mutation_new`, `:1779-1783`). This matches supplement Def. 2.2 and Lean. *(Decision D-A below.)* | S |
+| 1.9 | AUDIT-21 | `_execute_without_enforcer`: call the same staleness routine as `check()` (forward **and** backward), not a forward-only copy. | S |
+| 1.10 | AUDIT-20 | On **every** execute, compare the stored AST fingerprint with the source being executed. If they differ, apply `[Inst-Edit]` before running. On the error path, mark the cell STALE. This also makes F1–F3 and non-FlowBook clients harmless to soundness. | M |
+| 1.11 | AUDIT-6 | Executions without a `cell_id` (console, debugger, variable inspector): treat them as an anonymous cell **above** all cells. Run the checks, and mark every cell whose `R`/`W` conflicts with its writes STALE; record no `R`/`W` for it. Read-only evaluations (inspector) then cost nothing. | M |
+| 1.12 | AUDIT-24 | Make `continue_after_violation` leave an accepted violating cell **STALE**, with reason `ACCEPTED_VIOLATION`, instead of CLEAN. Fix the docstring, which says enabled is the default when the default is off. Log a notice when a cell absent from the order is recorded without checks. | S |
+
+**Exit criteria.**
+- All AUDIT-1/2/3/5/6/9/10/12/20/21 tests pass.
+- `test_conformance_realkernel.py` and the paper-example suites stay green; tests deliberately updated per the
+  ground rules are listed.
+
+## Phase 2 — Checkpoint, diff and rollback fidelity
+
+| # | Issue | Change | Size |
+|---|---|---|---|
+| 2.1 | AUDIT-16 | **Never mutate the live object.** Remove `df[col] = converted` on the original (`deepcopy.py:1660-1670`). Convert only inside the copy, or drop the object-to-specialized conversion entirely. With `infer_string` on, its main string use is moot. | S |
+| 2.2 | AUDIT-17 | Follows from 2.1: compare the copy against the original's actual dtype, so reading an object Series is no longer reported as a mutation, and rollback no longer changes dtypes. | S |
+| 2.3 | AUDIT-13, T10 | Use a strict diff (`Diff(strict=True)`):<br>• type-exact scalars (`1` vs `1.0` vs `np.int64`) and bitwise float equality, so `-0.0` differs from `0.0`;<br>• dict key **order**;<br>• DataFrame `index.name`, `columns.name`, index dtype and `attrs`.<br>Map index/columns metadata changes to `Rows(d)` / `Cols(d)` writes. | M |
+| 2.4 | AUDIT-14 | Alias index (`memory_checkpoint.py:1254-1265`): follow `__self__`, `__func__`, `partial.func/.args/.keywords`, and `functools.cached_property` holders. | S |
+| 2.5 | AUDIT-18 | Run the recoverability classification **before** `_check_for_truncation`. Skip the truncation error for variables in `tracking.writes` (a rebinding needs no detail). | S |
+| 2.6 | AUDIT-11, AUDIT-15 | Restore only the keys the checkpoint holds: leave uncopyable bindings (generators, handles) alone, and don't rebind variables that did not change. Preserve numpy view aliasing by copying `.base` once in the memo and re-slicing. | M |
+| 2.7 | AUDIT-19, T11, FC-9 | Move `DataFrameProvenance` out of `df.attrs` into a `weakref.WeakKeyDictionary` side table keyed by the frame. Fix the docs that call it harmless. | M |
+
+**Exit criteria.** `test_paper_audit_checkpoint.py` passes, and the checkpoint/diff test suites stay green.
+Check that checkpoint overhead does not regress, using the overhead benchmark (`exp/overhead-ab` in FlowBookEval
+or `flowbook_compare_overhead` on a few notebooks).
+
+## Phase 3 — Read/write tracking (largest precision/recall impact)
+
+| # | Issue | Change | Size |
+|---|---|---|---|
+| 3.1 | T1, FC-7, CR-8 | **Conservative default for DataFrame reads.** If a cell reads frame `d` through any access whose columns are not all attributed, record `Cols(d)` plus `Col(d,c)` for every current column. "Not all attributed" covers a derived frame, a boolean mask, a method not on an explicit "reads only these columns" list, or an in-cell alias. Then, as a precision step, link derived frames to their source (a weak map from derived id to source id and column mapping) so common pipelines get exact column reads back. | L |
+| 3.2 | T2, CR-2 | Whole-frame readers (`repr`/`print`/`display`, `info`, `describe`, reductions, `iloc[row]`) also record `Cols(d)`. Rewrite CR-2 in `CONFLICT_RELATION.md` as a known gap that this closes. | S |
+| 3.3 | AUDIT-4, FC-8 | Element-wise updates (`loc`/`iloc`/`at`/`iat` setitem with a row selector, `mask`/`where(inplace)`, `update`): record them as a **read and a write** of the column. That makes them NO_READ_AND_WRITE when the column comes from an earlier cell, which is the paper's Fig. 5b rule, and leaves them allowed on a frame the cell itself created. *(Decision D-B.)* | M |
+| 3.4 | T3 | Stop spurious column reads:<br>• `eval`/`query`: parse the expression (`pandas.core.computation.expr`) and record only the names it uses;<br>• `df.a = v` on an existing column label: a pure column write;<br>• `apply(axis=1)`: keep recording all columns (documented over-approximation); this resolves the recorded eval FP `wlyp` and possibly `mpfv`. | M |
+| 3.5 | T4 | In `TrackingDict.__getitem__`, `get`, `__contains__` and `keys()`-based membership: record `Var(x)` **before** the lookup, so an absent name is still a read. | S |
+| 3.6 | T5 | Treat reads of `_`, `__`, `___`, `_N` and `Out[N]` as reads of a pseudo-location `Out(cell)` written by the producing cell. If that is too fiddly, block them like uncopyable reads, with a clear message. | M |
+| 3.7 | T6 | During tracked execution, route the user module's `__dict__` through the tracked mapping (a module subclass with `__getattr__`/`__setattr__`), so `__main__.x` and `sys.modules['__main__']` reads and writes are recorded. | M |
+| 3.8 | T7 | Keep tracking enabled during `var_expand`, filtering only FlowBook's own frame copy, so `{x}` and `$x` in magic arguments are reads. | S |
+| 3.9 | T8 | Split `_STATE_FREE_MAGICS`:<br>• inspectors (`%who`, `%whos`, `%pinfo`, `%psource`, `%pdef`) read their argument, or every user variable;<br>• configuration magics (`%precision`, `%config`, `%autocall`, `%xmode`, `%matplotlib`, `%load_ext`, `%autoreload`) write a pseudo-location `Config` that **every** cell reads.<br>Only magics that are truly state-free stay on the list. | M |
+| 3.10 | T9 | `%%bash`/`%%sh`/`%%script`/`%%system`: show the same "outside guarantees" warning as `!`, and conservatively record a write to `File(*)` (conflicts with every file read). | S |
+| 3.11 | AUDIT-8 | Do not record `exists`/`stat`/`isdir` probes as content reads of a path the **same cell** later writes, or model existence separately (`FileExists(p)`). | S |
+| 3.12 | CR-3 | Record `rename(columns=…, inplace=True)` as `Cols(d)` (plus `Col` writes for the renamed labels), not `Rows(d)`. Whether it is still rejected as an invalid in-place mutation follows the paper's in-place rule. | S |
+| 3.13 | (eval FPs) | FlowBookEval's recorded "read after the cell's own write" false positives (`tltm`, `deds`, `vygp`, `shie`, `hbvx`): a read of a column/structure the same cell already wrote must not count as read-before-write. Find the tracker path (`head()`/`to_csv`/`apply` after the write) and fix it. | M |
+| 3.14 | minor | `_process_diagnostic_magic` (`flowbook_kernel.py:1794`): match `%diagnostic` as a whole token, not as a prefix of `%diagnostics…`. | S |
+
+**Exit criteria.**
+- `test_paper_audit_tracking.py` and the AUDIT-4/8 tests pass.
+- Rerun FlowBookEval step A (Phase 7) before merging: 3.1–3.3 add flags and 3.4/3.13 remove them, and the net
+  effect on the paper's 203 flagged cells must be known.
+
+## Phase 4 — Files and the virtual filesystem
+
+| # | Issue | Change | Size |
+|---|---|---|---|
+| 4.1 | AUDIT-7 | Split the two scopes in `virtual_fs.py`:<br>• `_should_track_path`: widen to all paths except an exclude list (Python prefix and site-packages, `~/.cache`, `~/.config`, `/proc`, `/sys`, `/dev`, the Jupyter runtime directory, FlowBook's temp directories). *(Decision D-D on `/tmp`.)*<br>• `_should_overlay`: keep limited to the notebook directory. | M |
+| 4.2 | AUDIT-7 | Wrap native I/O entry points: `pyarrow.parquet.read_table`/`write_table`, `pyarrow.feather`, `pandas.read_parquet`/`to_parquet`/`read_feather`/`to_feather`, `numpy.load`/`save`/`savez`, and `h5py.File`. Record `File(p)` reads/writes, and route writes under the notebook directory through the overlay so rollback covers them. | M |
+| 4.3 | D8 | Default to **tracking-only** mode, or keep full VFS but show a one-time visible notice that file writes are held until `%commit_files`. Document the semantics either way. *(Decision D-C.)* | S |
+
+**Exit criteria.** AUDIT-7/8 tests pass, and `test_virtual_fs.py` is updated for the split scopes. Smoke-test a
+joblib/loky `n_jobs=2` model fit and matplotlib inside the kernel, to show nothing outside the notebook directory
+is redirected.
+
+## Phase 5 — Clients: frontend, MCP and protocol
+
+| # | Issue | Change | Size |
+|---|---|---|---|
+| 5.1 | F1 | `executionhook.ts:308-332`: key edit listeners on the cell **model** instance, not the id; re-attach when a model with a known id is re-inserted (a JupyterLab move). | S |
+| 5.2 | F2 | Keep one comm per notebook/kernel (`Map<NotebookPanel, IComm>`). Send `cell_edited` and `notebook_structure` on the comm of the notebook where the event happened, and flush the edit debounce on tab switch. | M |
+| 5.3 | F3, F4 | On (re)connect and after a kernel restart, send `sync`. The kernel's sync reply includes the executed-cell set and the stale set; the frontend rebuilds `_executedCells` and `StalenessManager` from it. The toolbar's "unrun" uses the kernel's never-executed set instead of `executionCount === null`. | M |
+| 5.4 | F5 | Treat whitespace-only cells that the kernel has `R`/`W` for as **stale-visible**: highlight them, offer them in the toolbar, and let running an empty cell clear its writes (a delete-like transition). | S |
+| 5.5 | AUDIT-23 | MCP `session.py:738-743,976`: treat `stale_cells` from **any** metadata (including `cell_id == ""`) as the absolute set, as the frontend does. | S |
+| 5.6 | AUDIT-22 | Before every execute and structure send, MCP re-reads the live order (Contents API / Y.js). Add a monotonic `structure_rev` to `notebook_structure`; the kernel ignores an older revision and replies with the current order. After 1.7, a stale order can no longer leave a cell wrongly clean; this keeps the two clients' orders the same. | M |
+| 5.7 | P1 | Add `unrecoverable_mutation` and `stale_read` to TS `PredicateType` (`types.ts:145-149`), plus a shared parity fixture for `ErrorType`. Rename the server's `FlowbookKernelClient` (`server/kernel_manager.py:12`) to `ServerKernelClient`, to end the name clash with `kernel/flowbook_client.py`. | S |
+| 5.8 | AUDIT-1 via MCP | Make MCP `move_cell` send the new order, so the kernel applies the Phase 1.7 rule; nothing more to do once 1.7 lands. Add an MCP-level test. | S |
+
+**Exit criteria.**
+- `audit_repros.spec.ts` (`it.failing`), `test_paper_audit_protocol.py` and `test_paper_audit_mcp.py` all pass.
+- Jest and Python parity tests (`test_frontend_parity.py`) stay green.
+
+## Phase 6 — Specs, docs and the paper
+
+| # | Issues | Change | Size |
+|---|---|---|---|
+| 6.1 | FD-1, D2, CR-6 | Adopt one predicate naming everywhere. Recommended: the paper's names (`WriteAboveRead`, `NoReadAboveWrite`, `NoWriteBelowRead`) in the spec, UI strings and docs, with code identifiers renamed or aliased. The wire protocol keeps its current `error_type` strings plus a mapping table, to avoid breaking clients. Rename the `Figure4/5/6`/Healthcare test classes to the paper's figures. | M |
+| 6.2 | FD-2, FD-3, FD-8, FD-7 | `FORMAL_DEVELOPMENT.md` §1–§6: replace with a pointer to the supplement plus a summary in its notation. Def. 2.2 becomes the invariant (now enforced after 1.8), and Progress is added. `lean-proofs/` is cited as the mechanization. Remove the §10 weakened predicates once Phase 1 makes them unnecessary. | M |
+| 6.3 | FD-4, FD-9, FD-10 | Add a "Refinement" section: why `RecoverableMutation` establishes the supplement's "evaluation writes only `w`" assumption; the coverage obligation for ▷ (every column access is attributed, or the conservative default of 3.1 applies); and how files, uncopyables, `%diagnostic`, continue mode, id-less executions and magics map onto the model. | M |
+| 6.4 | FC-3–FC-6, FC-10, CR-1, CR-4, CR-5 | Fix the implementation map and the stale statements: the WBR enforcement, which function implements BackwardStale, the comm/`flowbook_update` protocol, `R_i` as a `ReadLocSet`, §11.3 notation, delete the CR-1 "granularity rule", the CR-4 "bridging" wording, and the CR-5 path. | S |
+| 6.5 | FC-7, FC-8, FC-9 | Remove "Sound but conservative" until Phases 1–3 land, then restate it with the coverage obligation. Add the element-wise rule (3.3). Describe the provenance side table (2.7). | S |
+| 6.6 | D1 | Keep both spec docs on the main line (restored on `paper-audit`). Restore or remove the citations of `analysis.md` and `main.tex`, and of `MCP_ARCHITECTURE.md` / `FRONTEND_TESTING.md` in `CLAUDE.md`. Fix the MCP tool count (32). | S |
+| 6.7 | D3 | Primer: replace the `df = df.fillna(0)` NoWriteBelowRead example, which itself violates NoReadAndWrite, with a clean one (e.g. `@A print(df.shape)` … `@C df.drop(columns=…, inplace=True)`). | S |
+| 6.8 | FD-5, FD-6 | Supplement: use splice notation in Fig. 8 [Std-Insert] and Fig. 9 [Inst-Insert] (`C' = C_{1..i-1}, c, C_{i..n}` etc.); fix the [Inst-Delete] proof prose to name ForwardStale (reads **and** writes) and BackwardStale. | S |
+| 6.9 | D8, AUDIT-24, AUDIT-7 | Paper §4.5/§5: state the VFS default (or the new tracking-only default), that the evaluation ran with `continue_after_violation`, and any remaining file-I/O limits. | S |
+| 6.10 | D9 | Build and check `lean-proofs/` in CI (needs the toolchain host allowed). If the move/insert/delete code is restructured in 1.7, add a test that replays the Lean kernel's reference scenarios (`Figures 3 and 4`) against the Python enforcer. | M |
+
+## Phase 7 — Re-measure FlowBookEval and update the paper
+
+1. Record the FlowBook commit (`audit-fixes` head) in `PROVENANCE.md`.
+2. Rerun step A on all 61 notebooks (cluster). Diff the flagged cells against `data/baseline/cell_categories.tsv`
+   by notebook and code index.
+   - **Expected additions:** element-wise writes (3.3, about 1 cell by static estimate); show-then-add-column
+     (3.2, about 4 cells); possibly more from the conservative reads (3.1).
+   - **Expected removals:** `wlyp` and possibly `mpfv` (3.4), and `tltm`, `deds`, `vygp`, `shie`, `hbvx` (3.13).
+3. Run steps B, C, R and S **only on the changed cells** (their harnesses take a cell list). Then run
+   `analysis/rerun_breakdown.py`.
+4. Rerun the overhead measurement (RQ1): Phase 2 and 3 change checkpoint and tracking cost.
+5. Step D/E repairs: re-verify the 48 repaired notebooks under the new FlowBook (C-full only). Re-run the agent
+   only on notebooks whose verification changes.
+6. Update the paper's numbers, figures and the 5% false-positive claim. Note the new commit in the artifact.
+
+---
+
+## Decisions needed before starting (recommended choice first)
+
+| ID | Question | Options |
+|---|---|---|
+| D-A | NoWriteBelowRead against stale earlier cells (AUDIT-12) | **Check all earlier cells (match the supplement and Lean)** · keep clean-only and prove the weaker invariant |
+| D-B | Element-wise DataFrame updates (AUDIT-4) | **Model as column read + write (rejected when the column is from an earlier cell; allowed on own frames)** · reject outright, as the paper's wording says |
+| D-C | VFS default (D8) | **Tracking-only by default, overlay opt-in** · keep the overlay with a visible notice |
+| D-D | Track files under `/tmp` (AUDIT-7) | **Track `/tmp` except FlowBook's own temp dirs** · exclude `/tmp` and document it |
+| D-E | Precision of MOVE (AUDIT-1) | **Literal delete + insert now (matches the proof)** · a precise rule later, with a Lean proof |
+| D-F | Predicate naming (FD-1) | **Paper names in docs/UI, wire strings unchanged** · rename everything, including the protocol |
+| D-G | Re-measure the evaluation (Phase 7) | **Rerun step A, and B/C/R/S on changed cells only** · full rerun of every step |
+
+## Order and dependencies
+
+```
+Phase 0 ──► Phase 1 ──► Phase 2 ──► Phase 3 ──► Phase 7 (eval)
+              │            │          │
+              │            └──────────┴──► Phase 4
+              └──► Phase 5 (5.5–5.8 need 1.7; 5.1–5.4 independent)
+Phase 6 runs alongside: each phase updates the spec; 6.x is the final pass.
+```
+
+Rough size (one person): Phase 0 ≈ 1 day · Phase 1 ≈ 5–6 days · Phase 2 ≈ 4 days · Phase 3 ≈ 8–10 days ·
+Phase 4 ≈ 3 days · Phase 5 ≈ 4 days · Phase 6 ≈ 4 days · Phase 7 ≈ 2 days of work plus cluster time.
+Phases 1, 2 and 5 can proceed in parallel once Phase 0 is in.
+
+## Issue → plan index
+
+| Issue | Step | Issue | Step | Issue | Step |
+|---|---|---|---|---|---|
+| AUDIT-1 | 1.7, 5.8 | AUDIT-13 | 2.3 | T1 | 3.1 |
+| AUDIT-2 | 1.6 | AUDIT-14 | 2.4 | T2 | 3.2 |
+| AUDIT-3 | 1.5 | AUDIT-15 | 2.6 | T3 | 3.4 |
+| AUDIT-4 | 3.3 | AUDIT-16 | 2.1 | T4 | 3.5 |
+| AUDIT-5 | 1.3 | AUDIT-17 | 2.2 | T5 | 3.6 |
+| AUDIT-6 | 1.11 | AUDIT-18 | 2.5 | T6 | 3.7 |
+| AUDIT-7 | 4.1, 4.2 | AUDIT-19 | 2.7 | T7 | 3.8 |
+| AUDIT-8 | 3.11 | AUDIT-20 | 1.10 | T8 | 3.9 |
+| AUDIT-9 | 1.1 | AUDIT-21 | 1.9 | T9 | 3.10 |
+| AUDIT-10 | 1.2 | AUDIT-22 | 5.6 | T10 | 2.3 |
+| AUDIT-11 | 2.6 | AUDIT-23 | 5.5 | F1–F5 | 5.1–5.4 |
+| AUDIT-12 | 1.8 | AUDIT-24 | 1.12, 6.9 | P1 | 5.7 |
+| D1 | 6.6 | D2 | 6.1 | D3 | 6.7 |
+| D4 | Phase 0 | D5 | Phase 0 | D6 | Phase 0 |
+| D7 | Phase 0 | D8 | 4.3, 6.9 | D9 | 6.10 |
+| FD-1 | 6.1 | FD-2, 3, 7, 8 | 6.2 | FD-4, 9, 10 | 6.3 |
+| FD-5, 6 | 6.8 | FC-1 | 1.7 | FC-2 | 1.5 |
+| FC-3 | 1.6, 6.4 | FC-4–6, 10 | 6.4 | FC-7 | 3.1, 6.5 |
+| FC-8 | 3.3, 6.5 | FC-9 | 2.7, 6.5 | FC-11 | 1.3 |
+| CR-1, 4, 5 | 6.4 | CR-2 | 3.2 | CR-3 | 3.12 |
+| CR-6 | 6.1 | CR-7 | 1.5 | CR-8 | 3.1 |
