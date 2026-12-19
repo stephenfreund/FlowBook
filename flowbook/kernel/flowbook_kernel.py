@@ -363,7 +363,25 @@ from flowbook.kernel_support.checkpoint import filter_user_namespace
 from flowbook.kernel_support.deepcopyable import check_deepcopyable
 from flowbook.kernel_support.timeout_handler import CellTimeoutHandler
 from flowbook.kernel_support import class_scope
-from flowbook.kernel_support.tracking import TrackingDict, rollback_module_bindings
+_SHELL_CELL_MAGIC = re.compile(r"%%(bash|sh|script|system)\b")
+_SHELL_CELL_WARNING = (
+    "Cell runs a shell cell magic: its file effects are not tracked, so FlowBook "
+    "treats it as writing every file (File(*)) and its other side effects are "
+    "outside the reproducibility guarantees."
+)
+
+
+def _expansion_names(cmd: str):
+    """Identifiers IPython's var_expand may substitute in ``cmd`` ({expr}, $name)."""
+    names = set(re.findall(r"\$\{?([A-Za-z_]\w*)", cmd))
+    for expr in re.findall(r"\{([^{}]*)\}", cmd):
+        names.update(re.findall(r"(?<![.\w'\"])([A-Za-z_]\w*)", expr))
+    return names
+
+
+from flowbook.kernel_support.tracking import (
+    TrackingDict, install_main_module_tracking, rollback_module_bindings,
+)
 from flowbook.util.cell_index import index_to_alpha
 from flowbook.util.output import error, log, timer, output
 
@@ -1324,8 +1342,17 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
             self._patch_transform_cell(tracking_dict)
 
             # Patch var_expand so the namespace copy behind `!cmd` lines and
-            # magic arguments is neither recorded nor read-blocked
+            # magic arguments is not recorded wholesale; only the names the
+            # expansion uses are reads (T7)
             self._patch_var_expand(tracking_dict)
+
+            # The display hook's bookkeeping reads (_, __, ___, _oh) are not
+            # user reads; its writes of _, __, ___ are (T5)
+            self._patch_displayhook(tracking_dict)
+
+            # `__main__.x` / sys.modules['__main__'].x go through the
+            # TrackingDict while a cell is tracked (T6)
+            install_main_module_tracking(self.shell.user_module, tracking_dict)
 
             # Route class-body name loads through TrackingDict.__getitem__ so
             # a class body's reads of notebook variables are tracked (a class
@@ -1383,10 +1410,46 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         def var_expand_untracked(cmd, depth=0, **kwargs):
             # depth + 1: skip this wrapper's frame so IPython still expands
             # against the caller's locals
+            tracking = tracking_dict._tracking_enabled
             with tracking_dict.suspended():
-                return original_var_expand(cmd, depth + 1, **kwargs)
+                expanded = original_var_expand(cmd, depth + 1, **kwargs)
+            if tracking and expanded != cmd:
+                # The names the expansion used are reads of the cell (T7)
+                for name in _expansion_names(cmd):
+                    if name in tracking_dict._real_ns:
+                        tracking_dict.get(name)
+            return expanded
 
         shell.var_expand = var_expand_untracked
+
+    def _patch_displayhook(self, tracking_dict: TrackingDict) -> None:
+        """Run the display hook's namespace update without recording its reads.
+
+        IPython's display hook reads ``_``, ``__``, ``___`` and ``_oh`` to
+        decide what to update. Those are bookkeeping, not reads by the cell
+        (recorded, they make every expression cell read and write ``_``). Its
+        rebinding of ``_``, ``__`` and ``___`` is recorded as a write, so a
+        later cell that reads ``_`` depends on this cell (T5).
+        """
+        hook = getattr(self.shell, "displayhook", None)
+        if hook is None or not hasattr(hook, "update_user_ns"):
+            return
+        original = hook.update_user_ns
+        names = ("_", "__", "___")
+
+        def update_user_ns(result):
+            tracking = tracking_dict._tracking_enabled
+            real = tracking_dict._real_ns
+            before = {n: real.get(n) for n in names}
+            with tracking_dict.suspended():
+                original(result)
+            if tracking:
+                for n in names:
+                    if real.get(n) is not before[n]:
+                        tracking_dict._prev_bindings.setdefault(n, before[n])
+                        tracking_dict._writes.add(n)
+
+        hook.update_user_ns = update_user_ns
 
     def _patch_run_code(self, tracking_dict: TrackingDict) -> None:
         """
@@ -1664,6 +1727,13 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                             file_tracking.file_reads_before_writes
                         )
                         tracking.file_writes = file_tracking.file_writes
+
+                    # %%bash / %%sh / %%script / %%system run a subprocess whose
+                    # file effects FlowBook cannot see: conservatively a write
+                    # of every file, File(*), plus a visible warning (T9).
+                    if tracking is not None and _SHELL_CELL_MAGIC.match(code.lstrip()):
+                        tracking.file_writes = set(tracking.file_writes or set()) | {"*"}
+                        self._shell_cell_warning = True
                 except KeyboardInterrupt:
                     # Timeout occurred - restore pre-state
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
@@ -1889,7 +1959,7 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            if stripped.startswith("%diagnostic"):
+            if re.match(r"%diagnostic(\s|$)", stripped):
                 # Found the magic - remove it and return remaining code
                 remaining_lines = lines[:i] + lines[i + 1 :]
                 return "\n".join(remaining_lines), True
@@ -1993,14 +2063,39 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
     # here or is one of FlowBook's own control magics; anything else (%time,
     # %timeit, %prun, %run, %store, %reset, %xdel, %aimport, %env, %cd, ...)
     # runs through the normal checkpoint/diff path.
+    #
+    # Inspectors (%who, %whos, %pinfo, %psource, ...) read the namespace and are
+    # tracked like code (T8). Configuration magics change how later cells run
+    # or print; they are untracked but write a pseudo-location `%name` that
+    # every tracked cell reads (_CONFIG_MAGICS, T8).
     _STATE_FREE_MAGICS = frozenset({
-        "matplotlib", "config", "load_ext", "reload_ext", "unload_ext",
-        "autoreload", "pwd", "who", "whos", "who_ls", "lsmagic", "magic",
-        "quickref", "history", "hist", "pip", "conda", "mamba", "micromamba",
-        "pinfo", "pinfo2", "psearch", "pdoc", "pdef", "psource", "pfile",
-        "colors", "xmode", "precision", "automagic", "autocall", "autosave",
-        "page", "dirs", "dhist", "load",
+        "pwd", "lsmagic", "magic", "quickref", "history", "hist",
+        "pip", "conda", "mamba", "micromamba", "autosave", "page", "dirs",
+        "dhist", "load",
     })
+
+    _CONFIG_MAGICS = frozenset({
+        "matplotlib", "config", "load_ext", "reload_ext", "unload_ext",
+        "autoreload", "colors", "xmode", "precision", "automagic", "autocall",
+    })
+
+    def _config_magic_writes(self, code: str) -> frozenset:
+        """Pseudo-locations ``%name`` written by the configuration magics in a
+        magic-only cell. ``%matplotlib inline`` selects Jupyter's default
+        backend and writes nothing."""
+        from flowbook.kernel.locations import WriteLoc
+        out = set()
+        for raw in code.strip().split("\n"):
+            line = raw.strip()
+            if not line.startswith("%") or line.startswith("%%"):
+                continue
+            parts = line[1:].split()
+            if not parts or parts[0] not in self._CONFIG_MAGICS:
+                continue
+            if parts[0] == "matplotlib" and parts[1:] in (["inline"], []):
+                continue
+            out.add(WriteLoc.var("%" + parts[0]))
+        return frozenset(out)
 
     def _own_magic_names(self) -> frozenset:
         """Names of the line magics FlowBook itself registers (control magics)."""
@@ -2032,7 +2127,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 parts = line[1:].split(None, 1)
                 name = parts[0] if parts else ""
                 if allowed is None:
-                    allowed = self._STATE_FREE_MAGICS | self._own_magic_names()
+                    allowed = (self._STATE_FREE_MAGICS | self._CONFIG_MAGICS
+                               | self._own_magic_names())
                 if name in allowed:
                     continue
             return False
@@ -2067,7 +2163,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         if self._cell_id:
             # R = W = ∅ now: forward and backward staleness for the dropped
             # writes, exactly as check() would (AUDIT-21).
-            self._enforcer.record_empty_execution(self._cell_id)
+            self._enforcer.record_empty_execution(
+                self._cell_id, writes=self._config_magic_writes(code))
 
         # Shell escape hatch, made visible (audit): `!cmd` lines run
         # subprocesses whose file/environment effects FlowBook cannot track
@@ -2128,7 +2225,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
     ) -> None:
         """Display execution timing and Reproducibility metadata."""
         # Build metadata for display
-        structural_warnings = sdc_result.structural_warnings if sdc_result else []
+        structural_warnings = list(sdc_result.structural_warnings) if sdc_result else []
+        if getattr(self, "_shell_cell_warning", False):
+            self._shell_cell_warning = False
+            structural_warnings.append(_SHELL_CELL_WARNING)
 
         metadata = ReproducibilityMetadata(
             cell_id=self._cell_id or "",

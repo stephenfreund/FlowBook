@@ -151,6 +151,50 @@ or `flowbook_compare_overhead` on a few notebooks).
 | 3.13 | (eval FPs) | FlowBookEval's recorded "read after the cell's own write" false positives (`tltm`, `deds`, `vygp`, `shie`, `hbvx`): a read of a column/structure the same cell already wrote must not count as read-before-write. Find the tracker path (`head()`/`to_csv`/`apply` after the write) and fix it. | M |
 | 3.14 | minor | `_process_diagnostic_magic` (`flowbook_kernel.py:1794`): match `%diagnostic` as a whole token, not as a prefix of `%diagnostics…`. | S |
 
+**Status: done** (branch `audit-fixes`). Notes on what landed:
+- 3.1: derived frames are linked to their sources through `NDFrame.__finalize__` (`record_derivation`); a column
+  read on a derived frame maps to the source column, any other read to every source column plus `Cols`. A
+  `loc`/`iloc` getitem without a column part reads every column. In-cell aliases share the object key already.
+- 3.2: the whole-frame method list now includes `repr`, the `_repr_*_` hooks, every `to_*` writer, `info`,
+  `items`, `equals`, `compare`, `dot`, `memory_usage`, `value_counts`; these and `values`/`concat` record
+  `Cols(d)` too (`record_whole_read`).
+- 3.3: `loc`/`iloc`/`at`/`iat` setitem with a row selector other than `:` reads the column before writing it.
+  `mask`/`where(inplace)` and `update` already went through the whole-frame path.
+- 3.4: `query`/`eval` parse the expression (Python `ast`, with `@local` and backtick names) and read only the
+  names that are columns. `df.c = v` suspends tracking for pandas' internal lookup. `apply(axis=1)` with an
+  analyzable lambda/def (`row['c']`, `row.c` only) reads exactly those columns, so it is not always the whole
+  frame as planned.
+- 3.5: absent-name reads are recorded as `absent_reads`; they are excluded from WriteAboveRead (an absent name
+  is not an undefined read) but conflict with a later writer like any `Var` read.
+- 3.6: `_`, `__`, `___` are tracked as variables written by the displayhook (`_patch_displayhook`). `_N`, `_iN`,
+  `_ih`, `_oh`, `In`, `Out` raise `HistoryReadError` in user code (the "block" fallback of the plan).
+- 3.7: `install_main_module_tracking` swaps the user module's class for `_TrackedMainModule`, routing attribute
+  reads/writes/deletes through the TrackingDict.
+- 3.8: after expansion (still suspended), reads are recorded for the `$name`/`{expr}` names only.
+- 3.9: inspectors are tracked code now; configuration magics write `Var('%name')` and every cell reads all such
+  locations (`_config_locations`). `%matplotlib inline` / bare `%matplotlib` write nothing (the default).
+- 3.10: `%%bash`/`%%sh`/`%%script`/`%%system` add the `!` warning and a `File(*)` write; ▷ and ▷▷ treat `*` as
+  matching every path (Python and TypeScript, parity fixture extended).
+- 3.11: only directory probes (`os.path.isdir`, including the `os.stat` it makes) of a path the same cell then
+  writes are dropped. `exists`/`isfile`/`stat` stay content reads, so the caching idiom
+  (`if not exists(p): write(p)`) is still NoReadAndWrite, as its existing tests require.
+- 3.12: found a second cause: the `DataFrame._set_axis` patch treated BlockManager axis 0 as the index; it is
+  the columns. `df.columns = …` was a Rows write and `df.index = …` went unrecorded. Both fixed; the column-set
+  change is `Cols(d)` plus `Col` for removed and added labels. Tracked column deletions now count as recorded
+  writes in RecoverableMutation, so `rename(columns=…, inplace=True)` and `del df['b']` on an earlier cell's frame
+  are accepted (every change is a recorded write). `drop(columns=…, inplace=True)` still reads the dropped
+  column and stays NoReadAndWrite.
+- 3.13: a `Cols(d)` read after the cell's own column write of `d` (directly, or through a frame derived from
+  `d`) is not recorded; cross-cutting attributes keep their `Rows(d)` part. Covers `head()`, `print`, `to_csv`,
+  `isnull()`, `shape` and row-wise `apply` after a write (hbvx). A column-set read before the write is still a
+  conflict.
+- 3.14: `%diagnostic` must be followed by whitespace or the end of the line.
+- Also fixed: `ReproducibilityEnforcer.check` rebuilt `TrackingData` from an explicit field list and silently
+  dropped fields added later (`absent_reads`, `column_set_writes`); it now uses `model_copy`.
+- Existing tests updated on purpose: `drop_duplicates()` without subset reads every column; `query` reads only
+  the expression's columns; `%who` is tracked; `{x}` expansion records a read of `x`.
+- Not done: the FlowBookEval step-A rerun (Phase 7, excluded).
+
 **Exit criteria.**
 - `test_paper_audit_tracking.py` and the AUDIT-4/8 tests pass.
 - Rerun FlowBookEval step A (Phase 7) before merging: 3.1–3.3 add flags and 3.4/3.13 remove them, and the net

@@ -17,6 +17,7 @@ class _Stub:
     """Just enough of FlowbookKernel for the classifier."""
 
     _STATE_FREE_MAGICS = FlowbookKernel._STATE_FREE_MAGICS
+    _CONFIG_MAGICS = FlowbookKernel._CONFIG_MAGICS
 
     def _own_magic_names(self):
         return frozenset({"flowbook_status", "flowbook_stale", "continue_after_violation",
@@ -33,7 +34,6 @@ class _Stub:
     "%config InlineBackend.figure_format = 'retina'  # crisp",
     "%flowbook_status",
     "%continue_after_violation on\n%virtual_fs off",
-    "%who\n\n# done",
 ])
 def test_untracked(code):
     assert _Stub()._is_untracked_magic_cell(code)
@@ -53,6 +53,7 @@ def test_untracked(code):
     "x = 1",
     "%matplotlib inline\nx = 1",
     "%",                                      # degenerate
+    "%who\n\n# done",                          # inspectors read user variables (T8)
     "%matplotlib inline  # __flowbook_force_checkpoint__",
 ])
 def test_tracked(code):

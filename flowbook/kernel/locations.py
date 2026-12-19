@@ -390,6 +390,11 @@ def _same_dataframe(a: Optional[Qualifier], b: Optional[Qualifier]) -> bool:
 # =============================================================================
 
 
+# File(*): the file written by a shell cell magic (%%bash, ...), whose
+# effects are unknown. Conflicts with every File read and write.
+FILE_WILDCARD = "*"
+
+
 def write_conflicts_read(w: WriteLoc, r: ReadLoc) -> bool:
     """
     w ▷ r — does writing w invalidate reading r?
@@ -434,8 +439,10 @@ def write_conflicts_read(w: WriteLoc, r: ReadLoc) -> bool:
         return False
 
     # --- File(p) writes ---
+    # File(*) is written by a shell cell magic whose file effects are unknown:
+    # it conflicts with every file read (T9).
     elif w.type == WriteLocType.FILE:
-        return r.type == ReadLocType.FILE and w.name == r.name
+        return r.type == ReadLocType.FILE and (w.name == r.name or w.name == FILE_WILDCARD)
 
     return False
 
@@ -489,6 +496,8 @@ def write_conflicts_write(w1: WriteLoc, w2: WriteLoc) -> bool:
     | Cols(d)        | —       | d≡d'       | d≡d'     | —        | —        |
     | Rows(d)        | —       | d≡d'       | —        | d≡d'     | —        |
     | File(p)        | —       | —          | —        | —        | p=p'     |
+
+    File(*) (shell cell magic) overlaps every File write.
     """
     # --- Var(x) ---
     if w1.type == WriteLocType.VAR:
@@ -522,7 +531,8 @@ def write_conflicts_write(w1: WriteLoc, w2: WriteLoc) -> bool:
 
     # --- File(p) ---
     elif w1.type == WriteLocType.FILE:
-        return w2.type == WriteLocType.FILE and w1.name == w2.name
+        return w2.type == WriteLocType.FILE and (
+            w1.name == w2.name or FILE_WILDCARD in (w1.name, w2.name))
 
     return False
 
@@ -854,6 +864,10 @@ def tracking_to_writelocset(
         q = get_qualifier(var, namespace, stable_map)
         for c in col_set:
             locs.add(WriteLoc.col(q, c))
+
+    for var in (getattr(tracking, "column_set_writes", None) or set()):
+        q = get_qualifier(var, namespace, stable_map)
+        locs.add(WriteLoc.cols(var, qualifier=q))
 
     for path in (tracking.file_writes or set()):
         locs.add(WriteLoc.file(path))

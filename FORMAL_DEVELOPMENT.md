@@ -469,6 +469,31 @@ r ∈ ReadLoc ::= Var(x) | Col(d, c) | Cols(d) | Rows(d) | File(p)
 
 Note: Cross-cutting attributes (shape, values, etc.) emit both Cols and Rows reads.
 
+**Coverage of reads (refinement obligation).** For ▷ to be sound, every read of a
+frame must be attributed to the locations it depends on. The tracking layer does
+this as follows (`kernel_support/column_tracking.py`, `structural_tracking.py`,
+`tracking.py`; see `CONFLICT_RELATION.md` §When Each Location Is Generated):
+
+- Whole-frame readers (`repr`/`print`/`display`, `info`, `describe`, reductions,
+  `to_*`, `values`, `concat`, `iloc[row]`) read every column **and** `Cols(d)` (T2, CR-2).
+- A frame derived from tracked frames (`df[mask]`, `head()`, merges) is linked to
+  its sources through `NDFrame.__finalize__`; a read on it is a read on the
+  sources (T1).
+- Element-wise updates (`loc`/`iloc`/`at`/`iat` setitem with a row selector) read
+  the column as well as writing it (paper Fig. 5b, decision D-B).
+- `query`/`eval` read only the names in the expression; `apply(axis=1)` with a
+  function that only uses `row['c']`/`row.c` reads only those columns (T3).
+- A `Cols(d)` read made after the cell has itself written a column (or the
+  column set) of `d` is not an input and is not recorded (3.13).
+- `Var(x)` is recorded for names looked up but absent (`x in globals()`,
+  `globals().get('x')`), for names used in `{x}`/`$x` expansion of magic
+  arguments, for `__main__.x`, and for `_`, `__`, `___` (written by the
+  displayhook). `_N`, `_iN`, `In`, `Out` are blocked with an error (T4–T7).
+- A configuration magic (`%matplotlib <backend>`, `%config`, `%load_ext`, …)
+  writes the pseudo-location `Var('%name')`, which every other cell reads (T8).
+- A directory probe (`os.path.isdir`) of a path the cell then writes is not a
+  read of it; `exists`/`isfile`/`stat` are (AUDIT-8).
+
 **Code:** `ReadLoc` in `kernel/locations.py`, `tracking_to_readlocset()` converts TrackingData
 
 ### 8.2 Write Locations
@@ -483,9 +508,12 @@ w ∈ WriteLoc ::= Var(x) | Col(d, c) | Cols(d) | Rows(d) | File(p)
 | ----------- | --------------------------------------- | --------------------- |
 | Var(x)      | Variable completely replaced            | x = 42                |
 | Col(d, c)   | Column written (add, modify, or delete) | df["price"] = [1,2,3] |
-| Cols(d)     | Column structure changed                | dtype changes         |
-| Rows(d)     | Rows added/removed                      | df.append(...)        |
+| Cols(d)     | Column structure changed                | dtype changes, `rename(columns=…, inplace=True)`, `df.columns = …` |
+| Rows(d)     | Rows added/removed, index changed       | df.loc[len(df)] = r, `df.index = …` |
 | File(p)     | File written                            | df.to_csv("out.csv")  |
+| File(\*)    | Unknown file effects                    | a `%%bash`/`%%sh`/`%%script`/`%%system` cell |
+
+`File(*)` ▷ `File(p)` and `File(*)` ▷▷ `File(p)` hold for every `p`.
 
 **Code:** `WriteLoc` in `kernel/locations.py`, `changes_to_write_locs()` converts Change objects
 
@@ -553,7 +581,7 @@ w₁ ▷▷ w₂ — do writes w₁ and w₂ overlap?
 | Col(d, c)      | —       | d ≡ d' ∧ c = c' | d ≡ d'   | d ≡ d'   | —        |
 | Cols(d)        | —       | d ≡ d'          | d ≡ d'   | —        | —        |
 | Rows(d)        | —       | d ≡ d'          | —        | d ≡ d'   | —        |
-| File(p)        | —       | —               | —        | —        | p = p'   |
+| File(p)        | —       | —               | —        | —        | p = p' ∨ p = * ∨ p' = * |
 ```
 
 This lifts to sets: `W₁ ▷▷ W₂ = { w₁ ∈ W₁ | ∃ w₂ ∈ W₂ . w₁ ▷▷ w₂ }`.
@@ -766,6 +794,9 @@ How kernel events that the formal model does not name map onto it:
 | Cell raises (or times out) | Store rolled back; cell STALE with `execution_error`; R, W keep the last committed run | `mark_execution_error()` |
 | `NameError` for a name no cell above writes | Reported as a WriteBeforeRead violation (paper Fig. 3.2) | `_report_undefined_name()` |
 | Empty, comment-only, state-free magic, `%diagnostic` | [Inst-Run] with R = W = ∅ (ForwardStale and BackwardStale for the dropped writes) | `record_empty_execution()` |
+| Configuration magic only (`%matplotlib agg`, `%config …`, `%load_ext …`) | [Inst-Run] with R = ∅, W = {Var('%name')}; every other cell reads every `Var('%…')` written in the notebook | `record_empty_execution(writes=…)`, `_config_magic_writes()`, `_config_locations()` |
+| `%%bash`/`%%sh`/`%%script`/`%%system` cell | Outside the guarantees (same warning as `!`); W ∋ File(\*) | `_SHELL_CELL_MAGIC` in `flowbook_kernel.py` |
+| Inspector magics (`%who`, `%whos`, `%pinfo`, …) | Tracked like code: they read the variables they show | `_STATE_FREE_MAGICS` no longer lists them |
 | Code run without a cell id (console, debugger, inspector) | An anonymous cell above every cell, with no R, W or output: every executed cell whose R or W conflicts with its writes becomes STALE | `check_anonymous()` |
 | `continue_after_violation on` | A NoWriteBelowRead / unrecoverable-mutation violation is kept but the cell is STALE with `accepted_violation`, never CLEAN | `check()` STEP 4 |
 | Cell absent from the cell order | Recorded without predicate checks; stays STALE (logged) | `check()` |

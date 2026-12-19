@@ -227,6 +227,18 @@
       },
       "read": { "type": "col", "name": "price", "qualifier": "df2" },
       "conflicts": false
+    },
+    {
+      "desc": "File wildcard (shell cell magic) conflicts with any file read",
+      "write": { "type": "file", "name": "*" },
+      "read": { "type": "file", "name": "data.csv" },
+      "conflicts": true
+    },
+    {
+      "desc": "File wildcard does not conflict with Var",
+      "write": { "type": "file", "name": "*" },
+      "read": { "type": "var", "name": "x" },
+      "conflicts": false
     }
   ]
 }

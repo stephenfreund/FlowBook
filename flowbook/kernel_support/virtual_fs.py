@@ -106,6 +106,8 @@ class VirtualFileSystem:
 
         # Per-cell tracking (reset between cells)
         self._cell_reads_before_writes: Set[str] = set()
+        self._cell_probes: Set[str] = set()
+        self._dir_probe_depth = 0
         self._cell_writes: Set[str] = set()
 
         # Path filtering: only track paths under _notebook_dir (if set)
@@ -173,6 +175,7 @@ class VirtualFileSystem:
         self._write_paths.clear()
         self._deleted_paths.clear()
         self._cell_reads_before_writes.clear()
+        self._cell_probes.clear()
         self._cell_writes.clear()
         self._fd_to_path.clear()
 
@@ -232,13 +235,16 @@ class VirtualFileSystem:
     def get_cell_file_tracking(self) -> FileTrackingData:
         """Per-cell reads-before-writes and writes."""
         return FileTrackingData(
-            file_reads_before_writes=set(self._cell_reads_before_writes),
+            file_reads_before_writes=(
+                set(self._cell_reads_before_writes)
+                | (self._cell_probes - self._cell_writes)),
             file_writes=set(self._cell_writes),
         )
 
     def reset_cell_tracking(self) -> None:
         """Clear per-cell sets (keep overlay + cumulative)."""
         self._cell_reads_before_writes.clear()
+        self._cell_probes.clear()
         self._cell_writes.clear()
 
     # =========================================================================
@@ -316,8 +322,17 @@ class VirtualFileSystem:
 
         return True
 
-    def _track_read(self, path) -> None:
-        """Record a file read."""
+    def _track_read(self, path, probe: bool = False) -> None:
+        """Record a file read.
+
+        ``probe`` (or a call made inside ``os.path.isdir``): a check whether
+        the path is a directory. Writers make it on their target before
+        writing (``DataFrame.to_parquet`` does), so a directory probe of a
+        path the same cell then writes is not a read of it (AUDIT-8).
+        ``exists``/``isfile``/``stat`` stay content reads: a cell that writes
+        a file only when it does not exist yet (the caching idiom) behaves
+        differently on a rerun, and NoReadAndWrite must flag it.
+        """
         # Convert bytes paths to str (e.g., psutil passes b"/proc" to os.listdir at shutdown)
         if isinstance(path, bytes):
             path = os.fsdecode(path)
@@ -326,7 +341,10 @@ class VirtualFileSystem:
             return
         self._read_paths.add(abs_path)
         if abs_path not in self._cell_writes:
-            self._cell_reads_before_writes.add(abs_path)
+            if probe or self._dir_probe_depth:
+                self._cell_probes.add(abs_path)
+            else:
+                self._cell_reads_before_writes.add(abs_path)
 
     def _track_write(self, path) -> None:
         """Record a file write."""
@@ -360,6 +378,7 @@ class VirtualFileSystem:
             "os.mkdir": os.mkdir,
             "os.rmdir": os.rmdir,
             "os.path.exists": os.path.exists,
+            "os.path.isdir": os.path.isdir,
             "os.listdir": os.listdir,
             "os.stat": os.stat,
             "shutil.copy": shutil.copy,
@@ -700,6 +719,18 @@ class VirtualFileSystem:
         os.path.exists = patched_exists
         os.listdir = patched_listdir
         os.stat = patched_stat
+        _orig_isdir_full = self._originals["os.path.isdir"]
+
+        def patched_isdir_full(path):
+            # genericpath.isdir calls the patched os.stat (overlay-aware);
+            # the depth marks that stat as a directory probe (AUDIT-8)
+            vfs._dir_probe_depth += 1
+            try:
+                return _orig_isdir_full(path)
+            finally:
+                vfs._dir_probe_depth -= 1
+
+        os.path.isdir = patched_isdir_full
         shutil.copy = patched_shutil_copy
         shutil.copy2 = patched_shutil_copy2
         shutil.move = patched_shutil_move
@@ -844,8 +875,12 @@ class VirtualFileSystem:
             return _orig_isfile(path)
 
         def patched_isdir(path):
-            vfs._track_read(path)
-            return _orig_isdir(path)
+            vfs._track_read(path, probe=True)
+            vfs._dir_probe_depth += 1
+            try:
+                return _orig_isdir(path)
+            finally:
+                vfs._dir_probe_depth -= 1
 
         def patched_getsize(filename):
             vfs._track_read(filename)

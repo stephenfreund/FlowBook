@@ -44,7 +44,9 @@ Usage:
 from contextlib import contextmanager
 from typing import Dict, Generator, Optional, Set
 
+import builtins
 import os
+import re
 import types
 import pandas as pd
 
@@ -101,6 +103,21 @@ def _is_ipython_result_var(key: str) -> bool:
     if key in ('_ih', '_oh'):
         return True
     return False
+
+
+# IPython's "last output" names. They are tracked as ordinary variables (the
+# display hook writes them for a cell whose last line is an expression), so a
+# read of `_` depends on the producing cell (T5).
+_UNDERSCORE_NAMES = frozenset({"_", "__", "___"})
+
+# Output/input history keyed by execution count (`_3`, `Out[3]`, `_oh`, `_i3`,
+# `In`, ...): its contents depend on execution order, not on the notebook, so
+# a fresh run cannot reproduce it. Reads from user code are blocked (T5).
+_HISTORY_NAME = re.compile(r"^(_\d+|_i\d+|_i|_ii|_iii|_ih|_oh|In|Out)$")
+
+
+class HistoryReadError(NameError):
+    """A cell read IPython's execution-count history (`_3`, `Out`, `In`, ...)."""
 
 
 _UNBOUND = object()  # sentinel: the name had no binding before this cell
@@ -184,6 +201,8 @@ class TrackingDict(dict):
         real_ns_actual = real_ns if real_ns is not None else {}
         object.__setattr__(self, '_real_ns', real_ns_actual)
         object.__setattr__(self, '_reads_before_writes', set())
+        # Names looked up while unbound (subset of _reads_before_writes)
+        object.__setattr__(self, '_absent_reads', set())
         # First-write-in-cell snapshot of a name's previous binding, so a
         # rebinding to the identical object (re-running `import pandas as pd`)
         # can be recognized as a no-op write. See get_tracking_data().
@@ -208,7 +227,16 @@ class TrackingDict(dict):
     # =========================================================================
 
     def _check_blocked(self, key) -> None:
-        """Raise if key is read-blocked as uncopyable (tracking enabled)."""
+        """Raise if key is read-blocked as uncopyable or is execution-count
+        history (tracking enabled)."""
+        if (self._tracking_enabled and self._mirror_depth and isinstance(key, str)
+                and _HISTORY_NAME.match(key)):
+            raise HistoryReadError(
+                f"FlowBook blocked this read of '{key}': IPython's numbered "
+                f"output/input history depends on the order cells were run, so a "
+                f"fresh top-to-bottom run cannot reproduce it. Use a variable "
+                f"(or `_` for the previous output) instead."
+            )
         if self._tracking_enabled and key in self._blocked_reads:
             # Paper semantics for non-checkpointable objects: warn once and
             # block all subsequent reads (the value cannot be restored on
@@ -242,10 +270,29 @@ class TrackingDict(dict):
         elif _is_series(value):
             self._structural_tracker.register(value, key)
 
+    def _track_absent(self, key) -> None:
+        """Record a lookup by user code (while the cell's code runs) of a name
+        that is not bound (T4).
+
+        A failed lookup, ``'x' in globals()`` or ``globals().get('x')`` observes
+        that x is absent: a cell that later binds x changes what this cell sees.
+        Builtin names are skipped (every global lookup of ``print`` misses the
+        namespace first); a cell that shadows a builtin still conflicts through
+        the reads of cells that look the name up after it is bound.
+        """
+        if (self._tracking_enabled and self._mirror_depth and isinstance(key, str)
+                and key not in self._writes and not hasattr(builtins, key)):
+            self._reads_before_writes.add(key)
+            self._absent_reads.add(key)
+
     def __getitem__(self, key):
         self._check_blocked(key)
         self._apply_raw_key(key)
-        value = self._real_ns[key]
+        try:
+            value = self._real_ns[key]
+        except KeyError:
+            self._track_absent(key)
+            raise
         if self._tracking_enabled:
             self._track_read(key, value)
         return value
@@ -293,7 +340,15 @@ class TrackingDict(dict):
 
     def __contains__(self, key):
         self._apply_raw_key(key)
-        return key in self._real_ns
+        present = key in self._real_ns
+        if self._tracking_enabled and self._mirror_depth and isinstance(key, str):
+            # Membership tested by user code is a read of the name (T4).
+            if present:
+                if key not in self._writes:
+                    self._reads_before_writes.add(key)
+            else:
+                self._track_absent(key)
+        return present
 
     def __iter__(self):
         return iter(self._view())
@@ -309,9 +364,16 @@ class TrackingDict(dict):
     # =========================================================================
 
     def keys(self):
-        # Names-only access: reveals which variables exist, not their
-        # values. There is no location type for the namespace key set, so
-        # this is intentionally untracked (documented escape hatch).
+        # Names-only access reveals which variables exist (``dir()``,
+        # ``'x' in globals().keys()``). There is no location for the key set,
+        # so record a read of every bound user name: a cell that changes an
+        # existing binding stales the reader. A name that is absent at the time
+        # is not covered (T4; documented gap).
+        if self._tracking_enabled and self._mirror_depth:
+            from flowbook.kernel_support.checkpoint import is_valid_variable
+            for key, value in list(self._view().items()):
+                if is_valid_variable(key, value) and key not in self._writes:
+                    self._reads_before_writes.add(key)
         return self._view().keys()
 
     def _track_all_reads(self) -> None:
@@ -343,6 +405,7 @@ class TrackingDict(dict):
         self._check_blocked(key)
         self._apply_raw_key(key)
         if key not in self._real_ns:
+            self._track_absent(key)
             return default
         value = self._real_ns[key]
         if self._tracking_enabled:
@@ -554,6 +617,7 @@ class TrackingDict(dict):
     def reset_tracking(self):
         """Reset tracking state for a new cell execution."""
         self._reads_before_writes.clear()
+        self._absent_reads.clear()
         self._writes.clear()
         self._prev_bindings.clear()
         self._column_tracker.reset()
@@ -720,6 +784,15 @@ class TrackingDict(dict):
             for k, v in self.structural_reads.items()
             if k not in self._writes
         }
+        # Whole-frame readers (print, reductions, to_*) read the column set
+        # Cols(d) (T2)
+        for path in self._column_tracker.resolve_cols_reads_to_paths():
+            if path not in self._writes:
+                struct_reads.setdefault(path, set()).add("columns")
+        cols_set_writes = {
+            v for v in self._column_tracker.resolve_cols_writes_to_paths()
+            if v not in self._writes
+        }
 
         # Structural mutations: exclude variables that were wholly written
         # (their mutations are subsumed by the Var(x) write)
@@ -745,6 +818,8 @@ class TrackingDict(dict):
         track_imports = imports_tracked()
 
         def keep(name: str) -> bool:
+            if name in _UNDERSCORE_NAMES:
+                return True
             value = self._real_ns.get(name)
             if track_imports and isinstance(value, types.ModuleType):
                 # Module bindings are locations for the ordering predicates
@@ -768,6 +843,8 @@ class TrackingDict(dict):
         kept_writes = set(k for k in self._writes if keep(k))
         return TrackingData(
             reads_before_writes=set(k for k in self._reads_before_writes if keep(k)),
+            absent_reads=set(k for k in self._absent_reads
+                             if keep(k) and k not in self._real_ns),
             writes=kept_writes,
             rebound_same=set(k for k in kept_writes if is_noop_rebinding(k)),
             # Names now bound to a different object than before the cell (identity:
@@ -781,4 +858,63 @@ class TrackingDict(dict):
             index_mutations=index_muts,
             dtype_changes=dtype_chg,
             column_deletions=col_dels,
+            column_set_writes=cols_set_writes,
         )
+
+
+# =============================================================================
+# __main__ attribute access (T6)
+# =============================================================================
+
+# id(module) -> TrackingDict for modules switched to _TrackedMainModule
+_MAIN_TRACKERS: Dict[int, "TrackingDict"] = {}
+
+
+class _TrackedMainModule(types.ModuleType):
+    """Module class for the notebook's ``__main__`` while FlowBook tracks it.
+
+    ``import __main__; __main__.x`` (or ``sys.modules['__main__'].x``) reads the
+    module's ``__dict__`` directly, bypassing TrackingDict. With this class the
+    attribute protocol goes through the TrackingDict for user names while a
+    cell is tracked, so those reads and writes are recorded (T6). Dunder names
+    and access outside a tracked cell use the normal module behaviour.
+    """
+
+    def __getattribute__(self, name):
+        if not name.startswith("__"):
+            td = _MAIN_TRACKERS.get(id(self))
+            if td is not None and td._tracking_enabled:
+                try:
+                    return td[name]
+                except KeyError:
+                    pass
+        return types.ModuleType.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        td = _MAIN_TRACKERS.get(id(self))
+        if td is not None and td._tracking_enabled and not name.startswith("__"):
+            td[name] = value
+        else:
+            types.ModuleType.__setattr__(self, name, value)
+
+    def __delattr__(self, name):
+        td = _MAIN_TRACKERS.get(id(self))
+        if td is not None and td._tracking_enabled and not name.startswith("__"):
+            del td[name]
+        else:
+            types.ModuleType.__delattr__(self, name)
+
+
+def install_main_module_tracking(module, tracking_dict: "TrackingDict") -> bool:
+    """Route ``module``'s user attribute access through ``tracking_dict`` (T6).
+
+    Returns False if the module's class cannot be changed.
+    """
+    if not isinstance(module, types.ModuleType) or type(module) not in (types.ModuleType, _TrackedMainModule):
+        return False
+    try:
+        _MAIN_TRACKERS[id(module)] = tracking_dict
+        module.__class__ = _TrackedMainModule
+        return True
+    except TypeError:
+        return False

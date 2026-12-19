@@ -101,8 +101,6 @@ def test_dropped_column_write_marks_creator_stale(notebook):
     assert_output_consistent(notebook, s)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-4: element-wise df.loc updates are accepted as column "
-                                       "writes; the paper's Figure 5a scenario ends all clean")
 def test_figure5a_elementwise_update_scenario(notebook):
     s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'x': [0, 0, 0]})",
                   "B": "df.loc[0, 'x'] = 4",
@@ -116,15 +114,10 @@ def test_figure5a_elementwise_update_scenario(notebook):
         assert_output_consistent(notebook, s)
 
 
-_ELEMENTWISE_XFAIL = pytest.mark.xfail(
-    strict=True, reason="AUDIT-4: paper Section 4 / Figure 5b: element-wise updates are rejected "
-                        "and full-column assignment is required")
-
-
 @pytest.mark.parametrize("update", [
-    pytest.param("df.loc[0, 'x'] = 4", marks=_ELEMENTWISE_XFAIL),
-    pytest.param("df.iloc[0, 0] = 4", marks=_ELEMENTWISE_XFAIL),
-    "df.at[0, 'x'] = 4",                     # rejected today (as the paper says)
+    "df.loc[0, 'x'] = 4",
+    "df.iloc[0, 0] = 4",
+    "df.at[0, 'x'] = 4",
 ])
 def test_elementwise_update_rejected(notebook, update):
     s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'x': [0, 0, 0]})", "B": update})
@@ -189,8 +182,6 @@ def test_file_outside_working_directory_is_tracked(notebook, tmp_path):
     assert rejected(s, "C")
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-8: DataFrame.to_parquet to a fresh file is reported "
-                                       "as NO_READ_AND_WRITE and rejected (false positive)")
 def test_to_parquet_fresh_file_is_accepted(notebook):
     s = notebook({"A": "import pandas as pd",
                   "B": "pd.DataFrame({'a': [1]}).to_parquet('audit_fresh.parquet')"})
@@ -288,3 +279,74 @@ def test_del_of_variable_read_above_rejected(notebook):
         s.run(c)
     assert rejected(s, "C")
     assert s.run("B") == "1"
+
+
+# ---------------------------------------------------------------------------
+# 3.13: reads after the cell's own write (FlowBookEval false positives)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("after", [
+    "df.head()",
+    "print(df)",
+    "df.to_csv('audit_own_write.csv', index=False)",
+    "df.isnull().sum()",
+    "df.shape",
+    "df.apply(lambda r: r['a'], axis=1)",
+])
+def test_read_after_own_column_write_accepted(notebook, after):
+    s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})",
+                  "B": "df['b'] = [7, 8]\n" + after})
+    try:
+        s.run("A")
+        s.run("B")
+        assert not rejected(s, "B"), s.violations["B"]
+    finally:
+        if os.path.exists("audit_own_write.csv"):
+            os.remove("audit_own_write.csv")
+
+
+def test_row_apply_after_own_new_column_writes_accepted(notebook):
+    # hbvx shape: several row-wise applies, each adding a column
+    s = notebook({"A": "import pandas as pd\ndfs = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})",
+                  "B": "dfs['x'] = dfs.apply(lambda r: r['a'] + r['b'], axis=1)\n"
+                       "dfs['z'] = dfs.apply(lambda r: r.sum(), axis=1)\n"
+                       "dfs.isnull().sum()"})
+    s.run("A")
+    s.run("B")
+    assert not rejected(s, "B"), s.violations["B"]
+
+
+def test_column_set_read_before_own_write_still_rejected(notebook):
+    # Rerunning B alone would see the column it added: a real hazard
+    s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1, 2]})",
+                  "B": "df[f'c{len(df.columns)}'] = 0"})
+    s.run("A")
+    s.run("B")
+    assert rejected(s, "B")
+
+
+def _locs(s, cid, kind):
+    return {(l["type"], l["name"]) for l in s.write_locs.get(cid, []) if l["type"] == kind}
+
+
+def test_inplace_column_rename_is_a_column_set_write(notebook):
+    # CR-3: rename(columns=..., inplace=True) writes Cols(d) and the labels,
+    # not Rows(d). Every change is a recorded write, so it is a recoverable
+    # mutation and the cell is accepted (it was rejected, as a Rows write).
+    s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1], 'b': [2]})",
+                  "B": "df.rename(columns={'b': 'c'}, inplace=True)"})
+    s.run("A")
+    s.run("B")
+    assert ("cols", "df") in _locs(s, "B", "cols")
+    assert not _locs(s, "B", "rows")
+    assert not rejected(s, "B"), s.violations["B"]
+
+
+def test_index_assignment_is_a_rows_write(notebook):
+    # DataFrame._set_axis takes the BlockManager axis (columns = 0, index = 1)
+    s = notebook({"A": "import pandas as pd\ndf = pd.DataFrame({'a': [1, 2]})",
+                  "B": "df.index = ['x', 'y']"})
+    s.run("A")
+    s.run("B")
+    assert ("rows", "df") in _locs(s, "B", "rows")
+    assert not _locs(s, "B", "cols")

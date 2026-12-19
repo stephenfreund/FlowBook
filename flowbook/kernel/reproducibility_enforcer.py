@@ -945,6 +945,14 @@ class ReproducibilityEnforcer:
         my_position = self._get_position(cell_id)
         problems: List[Reason] = []
 
+        # Configuration magics (%precision, %config, ...) write a pseudo-location
+        # `%name`; every tracked cell reads every such location some cell
+        # writes, so editing the magic stales the cells it affects and running
+        # a cell above it after it ran is forward contamination (T8).
+        config_reads = self._config_locations(exclude=cell_id)
+        if config_reads:
+            tracking.reads_before_writes = set(tracking.reads_before_writes or set()) | config_reads
+
         # ================================================================
         # Expand column and structural tracking with aliases early
         # This ensures the expanded versions are used throughout.
@@ -995,22 +1003,16 @@ class ReproducibilityEnforcer:
                 idempotent_writes.add(name)
 
         # Replace tracking with expanded version for use throughout
-        tracking = TrackingData(
-            reads_before_writes=tracking.reads_before_writes,
+        # (model_copy keeps every other field, including ones added later:
+        # an explicit field list here once dropped absent_reads and
+        # column_set_writes)
+        tracking = tracking.model_copy(update=dict(
             writes=writes,
-            rebound_same=tracking.rebound_same,
-            rebound=tracking.rebound,
             idempotent_writes=idempotent_writes,
             column_reads_before_writes=expanded_column_reads,
             column_writes=expanded_column_writes,
             structural_reads=expanded_structural_reads,
-            row_mutations=tracking.row_mutations,
-            index_mutations=tracking.index_mutations,
-            dtype_changes=tracking.dtype_changes,
-            column_deletions=tracking.column_deletions,
-            file_reads_before_writes=tracking.file_reads_before_writes,
-            file_writes=tracking.file_writes,
-        )
+        ))
 
         # ================================================================
         # STEP 1: Compute r (reads) and w (writes) from tracking
@@ -1116,7 +1118,10 @@ class ReproducibilityEnforcer:
                 # Variable rebound — all columns recoverable
                 recoverable_column_changed[var] = cols
             else:
-                tw = set(tracked_col_writes.get(var, []))
+                # A tracked column deletion (del, drop/rename inplace,
+                # df.columns = ...) is a recorded write of that column (CR-3)
+                tw = set(tracked_col_writes.get(var, [])) | set(
+                    (tracking.column_deletions or {}).get(var, []))
                 rec = [c for c in cols if c in tw]
                 unrec = [c for c in cols if c not in tw]
                 if rec:
@@ -1788,7 +1793,11 @@ class ReproducibilityEnforcer:
             self._notebook_state, self._cell_order, cell_position + 1, len(self._cell_order) - 1
         )
         user_missing: Set[str] = set()
-        for var in R_i - all_writes_before - writes_after:
+        # Exempt too: names looked up while unbound that are still unbound
+        # (a failed lookup or membership test reads "absent", which a fresh run
+        # reproduces; T4).
+        absent = getattr(tracking, "absent_reads", None) or set()
+        for var in R_i - all_writes_before - writes_after - absent:
             if hasattr(builtins, var) or var in self._ambient or _is_ipython_history_name(var):
                 continue
             user_missing.add(var)
@@ -2169,27 +2178,40 @@ class ReproducibilityEnforcer:
                 log(f"[Anonymous] wrote {sorted(w.display_name() for w in hit)}: {self._cell_id_to_alpha(cid)} stale")
         return self.get_stale_cells()
 
-    def record_empty_execution(self, cell_id: str) -> List[str]:
-        """[Inst-Run] for a cell that ran with R = W = ∅ (empty, comment-only,
-        state-free magic, %diagnostic). Same staleness rules as check(), with
-        W'ᵢ = ∅: ForwardStale for the old writes, and BackwardStale for every
-        dropped location (AUDIT-21; previously forward only). Returns the
-        current stale cells."""
+    def _config_locations(self, exclude: Optional[str] = None) -> Set[str]:
+        """Names of the configuration pseudo-locations (``%name``) some cell in
+        the order writes (see record_empty_execution)."""
+        out: Set[str] = set()
+        for cid, ws in self._notebook_state.writes.items():
+            if cid == exclude or cid not in self._cell_order:
+                continue
+            for w in ws:
+                if w.type == WriteLocType.VAR and w.name.startswith("%"):
+                    out.add(w.name)
+        return out
+
+    def record_empty_execution(self, cell_id: str, writes: WriteLocSet = frozenset()) -> List[str]:
+        """[Inst-Run] for a cell that ran untracked (empty, comment-only,
+        state-free or configuration magic, %diagnostic): Rᵢ = ∅ and Wᵢ =
+        ``writes`` (the ``%name`` pseudo-locations of configuration magics, T8;
+        otherwise ∅). Same staleness rules as check(): ForwardStale for
+        Wᵢ ∪ W'ᵢ, and BackwardStale for every dropped location (AUDIT-21).
+        Returns the current stale cells."""
         from flowbook.util.output import log
 
         state = self._notebook_state
         old_writes = state.writes.get(cell_id, frozenset())
         state.reads[cell_id] = frozenset()
-        state.writes[cell_id] = frozenset()
+        state.writes[cell_id] = frozenset(writes)
         state.tracking_data.pop(cell_id, None)
         state.typed_changes.pop(cell_id, None)
         state.frame_columns.pop(cell_id, None)
 
-        if old_writes and cell_id in self._cell_order:
+        if (old_writes or writes) and cell_id in self._cell_order:
             pos = self._cell_order.index(cell_id)
-            state.propagate_staleness(cell_id, old_writes)
+            state.propagate_staleness(cell_id, frozenset(old_writes) | frozenset(writes))
             candidates = self._cell_order[:pos]
-            for loc in sorted(old_writes, key=lambda w: w.display_name()):
+            for loc in sorted(frozenset(old_writes) - frozenset(writes), key=lambda w: w.display_name()):
                 last_j = self._last_writer_covering(loc, candidates, self._namespace_hint)
                 if last_j is not None and state.is_clean(last_j):
                     state.add_reason(
@@ -2513,7 +2535,7 @@ def _extract_column_changes(
     # Only process variables that have column tracking
     tracked_vars = set(tracking.column_reads_before_writes.keys()) | set(
         tracking.column_writes.keys()
-    )
+    ) | set((tracking.column_deletions or {}).keys())
 
     for var_name in tracked_vars:
         if var_name not in diff_result.differences:

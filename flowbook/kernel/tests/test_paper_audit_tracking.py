@@ -97,7 +97,6 @@ def scenario(make, cells, edits):
 # 1. Column reads through derived DataFrames / unlisted methods are dropped
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="T1: column reads through derived frames/unlisted methods are dropped")
 @pytest.mark.parametrize("reader", [
     "print(df[df['b'] > 0]['a'].tolist())",          # boolean-mask selection
     "print(df.groupby('b').sum())",                  # groupby aggregation
@@ -115,7 +114,6 @@ def test_column_read_is_tracked_for_forward_staleness(nb, reader):
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T2: whole-frame reads do not read Cols(df)")
 def test_whole_frame_read_blocks_later_column_add(nb):
     # print(df) reads the column set; adding a column below must violate NoWriteBelowRead
     s = scenario(nb, {"A": DF, "B": "print(df)", "C": "df['c'] = 9"}, [])
@@ -126,7 +124,6 @@ def test_whole_frame_read_blocks_later_column_add(nb):
 # 2. Spurious column reads -> false rejections
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="T3: apply/eval/query record every column as read")
 @pytest.mark.parametrize("writer", [
     "df['c'] = df.apply(lambda r: r['a'] + r['b'], axis=1)",
     "df['c'] = df.eval('a + b')",
@@ -139,7 +136,6 @@ def test_rerun_of_unchanged_column_writer_is_accepted(nb, writer):
     assert s.violations["B"] == [], f"rerun rejected: R_B={s.read_locs['B']}"
 
 
-@pytest.mark.xfail(strict=True, reason="T3: attribute/eval column assignment recorded as a read")
 @pytest.mark.parametrize("writer", ["df.a = 5", "df.eval('a = b * 2', inplace=True)"])
 def test_column_assignment_spellings_accepted_like_setitem(nb, writer):
     s = scenario(nb, {"A": DF, "B": writer}, [])
@@ -150,7 +146,6 @@ def test_column_assignment_spellings_accepted_like_setitem(nb, writer):
 # 3. Variable reads/writes that escape TrackingDict
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="T4: failed lookups and membership tests are not reads")
 @pytest.mark.parametrize("reader", [
     "try:\n    print(x)\nexcept NameError:\n    print('undefined')",   # failed lookup
     "print('x' in globals())",
@@ -162,21 +157,18 @@ def test_lookup_of_absent_name_is_a_read(nb, reader):
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T5: IPython output variables are untracked")
 def test_underscore_read_tracked(nb):
     s = scenario(nb, {"A": "5", "B": "print(_ + 1)"}, [("A", "7")])
     assert "B" in s.stale
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T6: __main__ attribute access bypasses TrackingDict")
 def test_main_module_read_tracked(nb):
     s = scenario(nb, {"A": "x = 1", "B": "import __main__\nprint(__main__.x)"}, [("A", "x = 2")])
     assert "B" in s.stale
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T6: __main__ attribute access bypasses TrackingDict")
 def test_main_module_write_tracked(nb):
     s = scenario(nb, {"A": "x = 0", "B": "import __main__\n__main__.x = 1", "C": "print(x)"},
                  [("B", "import __main__\n__main__.x = 2")])
@@ -184,7 +176,6 @@ def test_main_module_write_tracked(nb):
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T7: var_expand suspends tracking for all magics")
 def test_var_expansion_in_magic_args_is_a_read(nb):
     s = scenario(nb, {"A": "x = 1", "B": "%env FB_V={x}\nimport os\nprint(os.environ['FB_V'])"},
                  [("A", "x = 2")])
@@ -196,21 +187,18 @@ def test_var_expansion_in_magic_args_is_a_read(nb):
 # 4. "State-free" magics that read or change state
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="T8: state-free magics are marked CLEAN with R=W=empty")
 def test_whos_output_depends_on_namespace(nb):
     s = scenario(nb, {"A": "x = 1", "B": "%whos"}, [("A", "x = 2")])
     assert "B" in s.stale
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T8: state-free magics are marked CLEAN with R=W=empty")
 def test_precision_magic_changes_later_output(nb):
     s = scenario(nb, {"A": "%precision 2", "B": "3.14159"}, [("A", "%precision 4")])
     assert "B" in s.stale
     assert_sound(nb, s)
 
 
-@pytest.mark.xfail(strict=True, reason="T9: %%bash file effects are untracked and unwarned")
 def test_bash_cell_magic_file_write_tracked(nb, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # kernel inherits cwd, so the file is inside the tracked tree
     f = "repro_bash.txt"

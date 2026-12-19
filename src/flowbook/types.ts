@@ -269,7 +269,8 @@ export function writeConflictsRead(w: IWriteLoc, r: IReadLoc): boolean {
       return false;
 
     case 'file':
-      return r.type === 'file' && w.name === r.name;
+      // File(*) (shell cell magic) conflicts with every file read
+      return r.type === 'file' && (w.name === r.name || w.name === '*');
 
     default:
       return false;
