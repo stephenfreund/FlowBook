@@ -243,9 +243,34 @@ rejected, `df.at` writes are rejected, and delete triggers forward staleness.
   Kaggle-style absolute data paths (`/kaggle/input/...`) are outside cwd.
 - **Repro:** A writes `[1]` with `pq.write_table`, B reads it, C overwrites with `[5]`. C is accepted, all clean;
   B reruns to `[5]`, while a fresh run gives `[1]`. The file write also escapes the VFS overlay and the rollback.
-- **Fix:** track all paths (excluding only FlowBook's own directories), and wrap the common native entry
-  points (`pyarrow.parquet`, `pyarrow.feather`, `pandas.read_parquet`/`to_parquet`, `np.load`/`np.save` via
-  fds, `h5py`). Otherwise state the limitation in §4.5.
+- **Fix:** widen *tracking*, not *redirection*, and wrap the common native entry points (`pyarrow.parquet`,
+  `pyarrow.feather`, `pandas.read_parquet`/`to_parquet`, `np.load`/`np.save` via fds, `h5py`). Otherwise state
+  the limitation in §4.5.
+  - **Two scopes share the cwd boundary.** `virtual_fs.py` decides both which paths are *tracked*
+    (`_should_track_path`, `:297-317`) and which writes are *redirected* to the overlay (`_should_overlay`,
+    `:281-295`) by the same "under the notebook directory" test. The redirect boundary is deliberate (its
+    docstring: "/dev/shm, /tmp pass through to real FS").
+  - **Keep the overlay limited to the notebook directory.** The patches are process-wide (`builtins.open`,
+    `os.*`, `shutil.*`). Overlaying every path would put writes anywhere into a private directory that
+    subprocesses and native code cannot see. That breaks joblib/loky memmaps in `/dev/shm` and `/tmp`, and
+    caches (matplotlib, Hugging Face, torch), and it discards log files outside the notebook directory at
+    shutdown.
+  - **Widen `_should_track_path` only, with an exclude list.** Exclude the Python prefix and site-packages,
+    `~/.cache`, `~/.config`, `/proc`, `/sys`, `/dev`, the Jupyter runtime directory, and FlowBook's temp
+    directories (overlay and file-checkpoint storage are already excluded). Without these, library caches
+    produce false positives. For example, matplotlib reading and rewriting its font cache in one cell would be
+    flagged NO_READ_AND_WRITE on that file. `/tmp` is a judgment call: notebooks do keep data there, and this
+    issue's own test uses it.
+  - **FlowBook's own files are unaffected either way.** Kernel logs go to stderr. The timing file
+    (`util/output.py:70-83`) is written with `io.open`, which the VFS does not replace: only `builtins.open`
+    is patched, and a kernel probe confirms `io.open is not builtins.open`. Checkpoint and overlay storage are
+    excluded temp directories. Comparison JSONs, MCP logs, discovery files and Slurm logs are written by other,
+    unpatched processes. (`FileOutputContext` in `output.py:185` uses the patched `open`, but its only entry
+    point, `tee_output`, has no callers.)
+  - **Log files written from notebook cells are mostly safe under wider tracking.** `logging.FileHandler`
+    opens its file once, and later records go through the open file object, which is not intercepted. So only
+    the cell that opens the log records a `File` write, and it does not cause staleness for the cells that log
+    later.
 - **Tests:** `test_native_file_write_conflicts_with_earlier_read`, `test_file_outside_working_directory_is_tracked`.
 
 ### AUDIT-8 — `DataFrame.to_parquet` to a fresh file is rejected as NO_READ_AND_WRITE (false positive)
@@ -420,6 +445,13 @@ Minor: `_process_diagnostic_magic` (`flowbook_kernel.py:1794`) also matches `%di
 - **D8 — Full VFS mode is on by default.** Files written by a notebook go to an overlay and reach disk only
   after `%commit_files`. This is a surprising user-facing semantic, and the paper does not mention it (§4.5
   only mentions checkpoint and rollback).
+  - **Example: a user log file.** A cell running `logging.basicConfig(filename='user.log')` in the notebook
+    directory sees `os.path.exists('user.log') == True`, and the file is recorded as a `File` write. But it
+    never appears on disk, and `disable()` deletes the overlay at kernel shutdown, so the log is lost unless the
+    user runs `%commit_files`. The same call with a path outside the notebook directory writes to disk normally
+    and is not tracked (AUDIT-7).
+  - **Fix:** either default to tracking-only mode (`enable_tracking_only`, which records paths without
+    redirecting), or show a visible notice that writes are held in the overlay.
 - **D9 — Lean proofs.** They contain no `sorry`, `admit` or `axiom`, and they model the paper and supplement faithfully,
   including move = delete + insert and the all-cells predicates. I could not build them here, because the
   Lean toolchain download host is blocked in this sandbox. Several items above (AUDIT-1, 2, 3, 12) are places
