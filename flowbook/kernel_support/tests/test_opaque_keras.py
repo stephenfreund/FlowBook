@@ -399,8 +399,9 @@ class TestKerasCustomAttributes:
         visited = set()
         _collect_reachable_ids(built_model, visited)
 
-        # Should find the shared_list since it's a custom attribute
-        assert id(shared_list) in visited
+        # Should find the list since it's a custom attribute. Keras 3 stores its own
+        # tracked copy of an assigned list, so look for the object the model holds.
+        assert id(built_model.custom_data) in visited
 
     def test_state_includes_custom_attrs(self, built_model):
         """get_mutable_state should include custom attributes."""

@@ -276,7 +276,7 @@ from flowbook.kernel.locations import (
     WriteLoc, WriteLocType, WriteLocSet, ReadLocSet, ReadLocType,
     write_conflicts_read,
     wlocs_conflict_rlocs, wlocs_conflict_wlocs,
-    write_covers_read, write_covers_write,
+    write_conflicts_write, write_covers_write,
     tracking_to_readlocset, tracking_to_writelocset,
     readlocset_to_list, writelocset_to_list,
 )
@@ -364,6 +364,10 @@ def _writes_in_range(
         tracking = notebook_state.get_tracking(cell_id)
         if tracking is not None:
             result.update(tracking.writes)
+        # A configuration magic's cell runs untracked; its %name pseudo-locations
+        # are only in the typed write set (record_empty_execution, T8)
+        result.update(w.name for w in notebook_state.writes.get(cell_id) or ()
+                      if w.type == WriteLocType.VAR and w.name.startswith("%"))
     return result
 
 
@@ -556,6 +560,10 @@ def _lcs(a: List[str], b: List[str], weight=None) -> Set[str]:
 
 
 _IPYTHON_HISTORY_RE = re.compile(r"^(_+|_i+|_i\d+|_\d+|_ih|_oh|_dh|In|Out)$")
+
+
+# The display hook's names for the last results
+_DISPLAY_NAMES = frozenset({"_", "__", "___"})
 
 
 def _is_ipython_history_name(name: str) -> bool:
@@ -843,22 +851,40 @@ class ReproducibilityEnforcer:
         self, loc: WriteLoc, candidates: List[str], namespace: Optional[dict] = None
     ) -> Optional[str]:
         """LastWriter for one location: the last cell in ``candidates`` (document
-        order) whose recorded writes cover ``loc`` (``write_covers_write``: ▷▷, or a
-        Var(x) write of the frame that ``loc`` is part of). Shared by [Inst-Delete]
-        and the dropped-write case of [Inst-Run] BackwardStale, so they cannot drift
-        apart (AUDIT-3)."""
-        def loc_id_of_var(name):
-            if namespace is None:
-                return None
-            obj = _ns_get(namespace, name)
-            return None if obj is None else self._stable_map.lookup(obj)
-
-        last_j = None
-        for cell_id in candidates:
+        order) whose recorded writes cover ``loc``: ▷▷, or the cell that created
+        the frame ``loc`` is part of. Rerunning the result must restore ``loc``, so a
+        cell that only gave that frame another name, or displayed it, is not one.
+        Shared by [Inst-Delete] and the dropped-write case of [Inst-Run]
+        BackwardStale, so they cannot drift apart (AUDIT-3)."""
+        part_of_frame = loc.type in (WriteLocType.COL, WriteLocType.COLS, WriteLocType.ROWS)
+        loc_id = getattr(loc.qualifier, "loc_id", None)
+        by_name = None
+        for pos in range(len(candidates) - 1, -1, -1):
+            cell_id = candidates[pos]
             cell_w = self._notebook_state.writes.get(cell_id, frozenset())
-            if any(write_covers_write(w, loc, loc_id_of_var) for w in cell_w):
-                last_j = cell_id  # keep scanning; last one wins
-        return last_j
+            if any(write_conflicts_write(w, loc) for w in cell_w):
+                return cell_id
+            if not part_of_frame:
+                continue
+            for w in cell_w:
+                if w.type != WriteLocType.VAR or w.name in _DISPLAY_NAMES:
+                    continue
+                bound = self._notebook_state.frame_bound(cell_id, w.name)
+                if bound is not None and bound == loc_id:
+                    if not self._only_aliases(bound, candidates[:pos]):
+                        return cell_id
+                elif by_name is None and write_covers_write(w, loc):
+                    by_name = cell_id  # the same name, but another or an unknown frame
+        # No cell is known to have created the frame (its creator was rerun or is
+        # gone): the last cell that bound its name, which only marks more stale.
+        return by_name
+
+    def _only_aliases(self, loc_id: int, above: List[str]) -> bool:
+        """Was the frame a cell bound already bound by a cell ``above`` it (``t = d``)?
+        Then the cell did not create the frame: it neither determines nor restores
+        the frame's columns (one it added itself is a Col write)."""
+        return any(loc_id == other for k in above
+                   for other, _ in self._notebook_state.frame_columns.get(k, {}).values())
 
     def _cell_id_to_alpha(self, cell_id: str) -> str:
         """Convert cell ID to @A notation using cell_order position."""
@@ -1542,9 +1568,6 @@ class ReproducibilityEnforcer:
             return None
 
         for later_cell_id in self._cell_order[my_position + 1:]:
-            if not self._notebook_state.has_record(later_cell_id):
-                continue
-
             # W_j as recorded (tracking ∪ recoverable diff locs, see
             # NotebookState.record_execution) unioned with the diff-derived
             # locs of its last run. Never the diff alone: a rerun that left
@@ -1829,30 +1852,49 @@ class ReproducibilityEnforcer:
         if not col_reads:
             return set()
 
-        def loc_id_of_var(name):
-            if namespace is None:
-                return None
-            obj = _ns_get(namespace, name)
-            return None if obj is None else self._stable_map.lookup(obj)
+        # Did cell j bind the frame r reads? By name: j bound the name r was read
+        # through, unless cell i itself rebound that name before the read. By
+        # identity: j bound the frame to another name. The identity is the one
+        # recorded when j ran; what the name holds now says nothing about j
+        # (names are rebound, and every display moves _, __ and ___). _, __ and
+        # ___ only ever alias a frame made elsewhere, so they count by name only.
+        read_first = tracking.reads_before_writes or set()
+
+        def binds(w, j, r):
+            q = r.qualifier
+            if w.name == getattr(q, "var_name", q) and w.name in read_first:
+                return True
+            if w.name in _DISPLAY_NAMES:
+                return False
+            bound = self._notebook_state.frame_bound(j, w.name)
+            return bound is not None and bound == getattr(q, "loc_id", None)
+
+        def creates(w, pos):
+            # A cell that gave an existing frame another name vouches for none of its
+            # columns: those may come from a cell since deleted or edited.
+            bound = self._notebook_state.frame_bound(above[pos], w.name)
+            return bound is None or not self._only_aliases(bound, above[:pos])
 
         missing: Set[str] = set()
         above = self._cell_order[:max(cell_position, 0)]
+
         below = self._cell_order[cell_position + 1:]
         for r in col_reads:
             if any(write_conflicts_read(w, r) for j in below for w in self._writes_of(j, namespace)):
                 continue  # reported as NoReadAboveWrite
-            for j in reversed(above):
+            for pos in range(len(above) - 1, -1, -1):
+                j = above[pos]
                 W_j = self._notebook_state.writes.get(j)
                 if not W_j:
                     continue
                 if any(write_conflicts_read(w, r) for w in W_j):
                     break  # Col(d, c) / Cols(d) written explicitly
-                binders = [w for w in W_j if w.type == WriteLocType.VAR
-                           and write_covers_read(w, r, loc_id_of_var)]
+                binders = [w for w in W_j if w.type == WriteLocType.VAR and binds(w, j, r)
+                           and creates(w, pos)]
                 if not binders:
                     continue
                 known = self._notebook_state.frame_columns.get(j, {})
-                cols = [known[w.name] for w in binders if w.name in known]
+                cols = [known[w.name][1] for w in binders if w.name in known]
                 if cols and not any(r.name in c for c in cols):
                     missing.add(r.display_name())
                 break

@@ -22,7 +22,7 @@ And additional per-cell metadata:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, TYPE_CHECKING
 
 import pandas as pd
 
@@ -83,9 +83,14 @@ class NotebookState:
     # CODE_CHANGED) rather than marking the cell stale.
     fingerprints: Dict[str, str] = field(default_factory=dict)  # cell_id -> AST fingerprint
     # Columns of each DataFrame a cell bound (rebound) when it last ran:
-    # cell_id -> var -> column labels. A Var(x) write produces exactly these
-    # columns; WriteAboveRead uses it for column reads (AUDIT-2).
-    frame_columns: Dict[str, Dict[str, FrozenSet[str]]] = field(default_factory=dict)
+    # cell_id -> var -> (stable id of the frame, column labels). A Var(x) write
+    # produces exactly these columns; WriteAboveRead uses it for column reads
+    # (AUDIT-2). The id says which frame x held then: x may hold another now.
+    frame_columns: Dict[str, Dict[str, Tuple[Optional[int], FrozenSet[str]]]] = field(default_factory=dict)
+
+    def frame_bound(self, cell_id: str, var: str) -> Optional[int]:
+        """Stable id of the DataFrame ``var`` held when ``cell_id`` bound it, or None."""
+        return self.frame_columns.get(cell_id, {}).get(var, (None, None))[0]
 
     # =========================================================================
     # Status Access
@@ -273,7 +278,7 @@ class NotebookState:
             self.writes[cell_id] = tracking_wlocs
 
         # Columns of the frames this cell bound (see frame_columns).
-        cols: Dict[str, FrozenSet[str]] = {}
+        cols: Dict[str, Tuple[Optional[int], FrozenSet[str]]] = {}
         if namespace is not None:
             for var in (tracking.writes or set()):
                 try:
@@ -282,7 +287,8 @@ class NotebookState:
                     val = None
                 if isinstance(val, pd.DataFrame):
                     try:
-                        cols[var] = frozenset(str(c) for c in val.columns)
+                        loc_id = stable_map.get_stable(val) if stable_map is not None else None
+                        cols[var] = (loc_id, frozenset(str(c) for c in val.columns))
                     except Exception:
                         pass
         self.frame_columns[cell_id] = cols

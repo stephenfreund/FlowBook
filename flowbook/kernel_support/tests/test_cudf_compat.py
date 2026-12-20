@@ -18,6 +18,17 @@ from flowbook.kernel_support.column_tracking import ColumnAccessTracker
 # Tests that run regardless of cudf installation
 # =============================================================================
 
+
+@pytest.fixture
+def cpu_checkpoints():
+    """Checkpoints as pandas objects in CPU memory (the default keeps cuDF objects on the GPU)."""
+    from flowbook.kernel_support import cudf_compat
+    previous = cudf_compat._CUDF_GPU_CHECKPOINT
+    cudf_compat.set_gpu_checkpoint_mode(False)
+    yield
+    cudf_compat.set_gpu_checkpoint_mode(previous)
+
+
 class TestCudfCompatBasics:
     """Test cudf_compat functions work without cudf installed."""
 
@@ -366,7 +377,7 @@ class TestCudfColumnTracking:
 class TestCudfCheckpoint:
     """Test cudf checkpoint save/restore functionality."""
 
-    def test_checkpoint_cudf_dataframe(self):
+    def test_checkpoint_cudf_dataframe(self, cpu_checkpoints):
         """cudf DataFrame should be checkpointed to CPU memory."""
         import cudf
         from flowbook.kernel_support.memory_checkpoint import MemoryCheckpoints
@@ -661,7 +672,7 @@ class TestCudfCheckpointCache:
 class TestTwoLevelCaching:
     """Test two-level caching optimization for cudf deepcopy."""
 
-    def test_cache_hit_returns_shallow_copy(self):
+    def test_cache_hit_returns_shallow_copy(self, cpu_checkpoints):
         """Cache HIT should return O(1) shallow copy of cached deepcopy."""
         import cudf
         import numpy as np
@@ -702,7 +713,7 @@ class TestTwoLevelCaching:
         finally:
             pd.options.mode.copy_on_write = False
 
-    def test_results_are_independent_with_cow(self):
+    def test_results_are_independent_with_cow(self, cpu_checkpoints):
         """Multiple cache HITs should return independent copies (CoW safety)."""
         import cudf
 
@@ -732,7 +743,7 @@ class TestTwoLevelCaching:
         finally:
             pd.options.mode.copy_on_write = False
 
-    def test_cache_invalidated_on_data_change(self):
+    def test_cache_invalidated_on_data_change(self, cpu_checkpoints):
         """When data changes, deepcopy cache should be invalidated."""
         import cudf
 

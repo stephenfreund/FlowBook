@@ -866,7 +866,7 @@ class StructuralAccessTracker:
         import warnings
         from pandas.errors import ChainedAssignmentError
         try:
-            from pandas.core.indexing import _LocIndexer, _iLocIndexer, _AtIndexer, _iAtIndexer, REF_COUNT_IDX
+            from pandas.core.indexing import _LocIndexer, _iLocIndexer, _AtIndexer, _iAtIndexer
             indexer_classes = [
                 ('_LocIndexer', _LocIndexer),
                 ('_iLocIndexer', _iLocIndexer),
@@ -890,13 +890,13 @@ class StructuralAccessTracker:
                     def wrapper(obj, *args, **kwargs):
                         # For __setitem__, check for chained assignment before proceeding
                         # Our wrapper chain adds 1 extra reference, so we adjust the threshold
-                        # from REF_COUNT_IDX (2) to REF_COUNT_IDX + 1 (3)
+                        # from 2 (the indexer and getrefcount's argument) to 3
                         if is_setitem:
                             # obj is the indexer (e.g., _iLocIndexer), obj.obj is the DataFrame/Series
                             target = getattr(obj, 'obj', None)
                             if target is not None:
                                 # Adjust threshold: pandas uses <= 2, we use <= 3 to account for wrapper
-                                if sys.getrefcount(target) <= REF_COUNT_IDX + 1:
+                                if sys.getrefcount(target) <= 3:
                                     warnings.warn(
                                         "A value is being set on a copy of a DataFrame or Series "
                                         "through chained assignment.\n"

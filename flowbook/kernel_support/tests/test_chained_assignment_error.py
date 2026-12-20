@@ -67,8 +67,11 @@ def execute_and_get_result(kernel_client, code, cell_id="test"):
         elif msg_type == "status" and msg["content"]["execution_state"] == "idle":
             break
 
-    # Get execute_reply
-    reply = kernel_client.get_shell_msg(timeout=10)
+    # Get the execute_reply of this request (replies to others may be queued)
+    while True:
+        reply = kernel_client.get_shell_msg(timeout=10)
+        if reply["parent_header"].get("msg_id") == msg_id:
+            break
 
     return {
         "outputs": outputs,

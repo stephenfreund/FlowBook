@@ -388,3 +388,191 @@ def test_joblib_and_matplotlib_smoke(notebook):
     out = s.run("B")
     assert not s.violations.get("A") and not s.violations.get("B"), s.violations
     assert "6" in out
+
+
+# ---------------------------------------------------------------------------
+# Column reads: which cell above created the frame (_uncovered_column_reads)
+# ---------------------------------------------------------------------------
+
+_AB = ("import pandas as pd\na = pd.DataFrame({'x': [1], 'y': [2]})\n"
+       "b = pd.DataFrame({'x': [1], 'z': [2]})")
+_D = "import pandas as pd\nd = pd.DataFrame({'x': [1]})"
+_ADD_Y = "\ndef add_y(f):\n    f['y'] = 1\n    return f"
+
+
+@pytest.mark.parametrize("cells", [
+    # every display moves _, __ and ___ to other frames
+    [_AB, "b", "a"],
+    [_AB, "b", "a", "s = 1\ns", "print(a['y'].sum())"],
+    # a rebound name does not hold the frame the earlier cell gave it
+    [_AB, "t = b", "t = a\nprint(a['y'].sum())"],
+    [_AB, "t = b", "t = a\nprint(t['y'].sum())"],
+    # columns a cell adds to an existing frame that then gets another name
+    [_D, "t = d", "d['y'] = 1", "u = d", "print(u['y'].sum())"],
+    [_D + _ADD_Y, "t = add_y(d)", "print(d['y'].sum())"],
+    [_D + _ADD_Y, "t = add_y(d)", "print(t['y'].sum())"],
+    [_D, "d.rename(columns={'x': 'y'}, inplace=True)\nt = d", "print(t['y'].sum())"],
+], ids=["display", "display-later-read", "rebound-read-source", "rebound-read-name", "alias-after-add",
+        "helper-read-source", "helper-read-name", "rename-alias"])
+def test_column_of_frame_made_above_is_not_undefined(notebook, cells):
+    ids = "ABCDEF"[:len(cells)]
+    s = notebook(dict(zip(ids, cells)))
+    for c in ids:
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+        assert "Error" not in s.outputs[c]
+
+
+@pytest.mark.parametrize("cells", [
+    [_D, "d['y'] = 1", "print(d['y'].sum())"],
+    [_D, "d = pd.DataFrame({'x': [1], 'y': [2]})", "print(d['y'].sum())"],
+    [_D, "d['y'] = 1", "pd.DataFrame({'q': [1]})", "print(d['y'].sum())"],
+    # a second name for the frame does not vouch for the deleted cell's column
+    [_D, "d['y'] = 1", "t = d", "print(d['y'].sum())"],
+    [_D, "d['y'] = 1", "t = d", "print(t['y'].sum())"],
+    [_D, "d['y'] = 1", "t = d", "u = t", "print(u['y'].sum())"],
+    [_D + _ADD_Y, "t = add_y(d)", "u = d", "print(u['y'].sum())"],
+], ids=["added", "rebound", "display-between", "alias-read-source", "alias-read-name", "alias-chain", "helper"])
+def test_column_added_only_by_deleted_cell_is_undefined(notebook, cells):
+    ids = "ABCDEF"[:len(cells)]
+    s = notebook(dict(zip(ids, cells)))
+    for c in ids[:-1]:
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+    _set_order(s, [c for c in ids if c != "B"])  # delete B
+    s.run(ids[-1])
+    assert "write_before_read" in str(s.violations.get(ids[-1]))
+
+
+# BackwardStale: the cell that must restore a location is the one that created it
+
+
+@pytest.mark.parametrize("cells, gone", [
+    ([_D, "d['x'] = 9", "print(d['x'].sum())"], "B"),
+    # a second name for the frame cannot restore its columns
+    ([_D, "t = d", "d['x'] = 9", "print(d['x'].sum())"], "C"),
+    # nor can a cell that displayed another frame (_ moves on)
+    ([_AB, "b", "a['x'] = 9", "a"], "C"),
+    ([_AB, "t = b", "a['x'] = 9", "t = a\nprint(t['x'].sum())"], "C"),
+], ids=["plain", "alias-between", "display-between", "rebound-between"])
+@pytest.mark.parametrize("how", ["delete", "edit"])
+def test_dropped_column_write_restored_by_creator(notebook, cells, gone, how):
+    ids = "ABCDEF"[:len(cells)]
+    s = notebook(dict(zip(ids, cells)))
+    for c in ids:
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+    if how == "delete":
+        _set_order(s, [c for c in ids if c != gone])
+    else:
+        s.run(gone, "pass")
+    _sync(s)
+    assert "A" in s.stale
+    _run_until_clean(s)
+    assert_output_consistent(notebook, s)
+
+
+# Configuration magics are written by the cell that has them (T8)
+
+
+@pytest.mark.parametrize("magic", ["%precision 3", "%load_ext autoreload",
+                                   "%config InlineBackend.figure_format = 'png'"])
+def test_configuration_magic_above_is_not_undefined(notebook, magic):
+    s = notebook({"A": magic, "B": "x = 1.23456", "C": "x"})
+    for c in "ABC":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+
+
+def test_configuration_magic_below_is_forward_contamination(notebook):
+    s = notebook({"A": "x = 1.23456\nx", "B": "%precision 3"})
+    s.run("A")
+    s.run("B")
+    s.run("A")
+    assert rejected(s, "A")
+
+
+def test_cudf_pandas_cells_are_tracked(notebook):
+    """Loading cudf.pandas turns pandas' internal classes into proxies; tracking must survive that."""
+    pytest.importorskip("cudf.pandas")
+    s = notebook({"L": "%load_ext cudf.pandas",
+                  "A": "import pandas as pd\nd = pd.DataFrame({'x': [1, 2]})",
+                  "B": "print(d['x'].sum())",
+                  "C": "d['x'] = d['x'] + 1"})
+    for c in "LAB":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+    assert s.write_locs["A"]
+    s.run("C")
+    assert rejected(s, "C")
+
+
+# A selection by column names has those columns whatever else the source has (T1, T2)
+
+_FRAMES = "import pandas as pd, numpy as np\nd = pd.DataFrame({'x': [1., 2.], 's': [2., 3.]})\nF = ['x', 's']"
+
+
+@pytest.mark.parametrize("use", [
+    "q = d[F].copy()\nq[F] = (q[F] - q[F].mean()) / q[F].std()",
+    "q = d[F]\nprint(q)",
+    "r = d[F].mean()",
+    "q = d[F].copy()\nr = np.asarray(q)",
+    "q = d.loc[d['x'] > 1, F].copy()\nr = np.asarray(q)",
+    "r = d.loc[0, 'x']",
+    "r = d.at[0, 'x']",
+    "d.loc[d['x'] > 1, F]",
+    "r = d.groupby('x')[['s']].mean()\nprint(r)",
+    "r = d.groupby('x')[['s']].agg(['mean', 'std'])\nprint(r)",
+    "r = d.groupby('x')[['s']].transform('mean').sum()",
+    "q = d[pd.Index(F)] * 2",
+])
+def test_using_a_selection_does_not_read_the_column_set(notebook, use):
+    s = notebook({"A": _FRAMES, "B": use, "C": "d['new'] = 1"})
+    for c in "ABC":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+
+
+@pytest.mark.parametrize("use", [
+    "r = d.mean()",
+    "print(d)",
+    "q = d.copy()\nr = q - 1",
+    "q = d[d['x'] > 0]\nr = q.sum()",
+    "q = d[[True, False]]\nr = q.sum()",
+    "q = d.loc[:, 'x':]\nr = q.sum()",
+    "q = d[d.columns]\nr = q.sum()",
+    "r = d.groupby('x').mean()\nprint(r)",
+    "q = d.loc[d['x'] > 0]\nprint(q)",
+    "r = d.loc[:, d.columns].sum()",
+    "r = d.iloc[:, :-1]",
+    "r = d.iloc[0, -1]",
+    "r = d.iloc[0]",
+    "r = d.iat[0, -1]",
+    "r = d.loc[:, 'x':]",
+    "r = d.loc[d['x'] > 1]",
+    "r = d.loc[:, lambda q: q.columns]",
+])
+def test_using_all_columns_still_reads_the_column_set(notebook, use):
+    s = notebook({"A": _FRAMES, "B": use, "C": "d['new'] = 1"})
+    for c in "AB":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+    s.run("C")
+    assert rejected(s, "C")
+
+
+def test_column_read_through_a_selection_still_conflicts(notebook):
+    s = notebook({"A": _FRAMES, "B": "q = d[F].copy()\nr = q.sum()", "C": "d['s'] = 0"})
+    s.run("A")
+    s.run("B")
+    s.run("C")
+    assert rejected(s, "C")
+
+
+@pytest.mark.parametrize("read", ["d.at[0, 's']", "d.iat[0, 1]", "d.loc[0, 's']", "d.loc[:, 'x':]", "d.iloc[0]"])
+def test_indexer_reads_the_column_it_returns(notebook, read):
+    s = notebook({"A": _FRAMES, "B": f"r = {read}", "C": "d['s'] = 0"})
+    s.run("A")
+    s.run("B")
+    s.run("C")
+    assert rejected(s, "C")

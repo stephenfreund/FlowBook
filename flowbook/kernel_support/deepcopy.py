@@ -270,7 +270,7 @@ from pandas.api.types import infer_dtype
 
 from flowbook.util.output import log, timer
 from flowbook.kernel_support.column_tracking import suspend_column_tracking
-from flowbook.kernel_support.opaque import OpaqueRegistry
+from flowbook.kernel_support.opaque import OpaqueRegistry, has_user_keras_classes, is_keras_model
 
 
 # Sentinel for memo lookups
@@ -1068,8 +1068,10 @@ def deepcopy(x, memo=None):
         # expensive Keras import (~3s) on every deepcopy call
         if _is_keras_model(x):
             _register_keras_handlers_if_needed()
-            # Retry dispatch after registration
+            # Functional models are their own class, so the exact type may be missing
             copier = _deepcopy_dispatch.get(cls)
+            if copier is None and OpaqueRegistry.get_handler(x) is not None:
+                copier = _deepcopy_keras_model
             if copier is not None:
                 y = copier(x, memo)
                 # Skip to the end
@@ -2083,6 +2085,15 @@ def _deepcopy_keras_model(model, memo: dict[int, Any]):
         memo[obj_id] = model_copy
         return model_copy
 
+    if has_user_keras_classes(model):
+        from flowbook.kernel_support.keras_copy import copy_keras_structure
+        try:
+            return copy_keras_structure(model, memo)
+        except TypeError:
+            # A Sequential or Functional model can still be rebuilt from its configuration
+            if type(model).__name__ not in ("Sequential", "Functional"):
+                raise
+
     # Check if model can be checkpointed (must be built)
     can_cp, error = handler.is_checkpointable(model)
     if not can_cp:
@@ -2100,18 +2111,8 @@ _keras_handlers_registered = False
 
 
 def _is_keras_model(x) -> bool:
-    """Check if x is a Keras model without importing Keras.
-
-    Uses module name checking to avoid the expensive Keras import.
-    """
-    cls = type(x)
-    module = getattr(cls, '__module__', '') or ''
-    # Check for tensorflow.keras or standalone keras
-    return 'keras' in module and any(
-        base.__name__ in ('Model', 'Sequential')
-        for base in cls.__mro__
-        if hasattr(base, '__name__')
-    )
+    """Check if x is a Keras model (also of a user's subclass) without importing Keras."""
+    return is_keras_model(x)
 
 
 def _register_keras_handlers_if_needed():
@@ -2438,6 +2439,13 @@ def _deepcopy_shap_explanation(explanation, memo: dict[int, Any]):
         if attr in immutable_array_attrs and isinstance(val, np.ndarray):
             # SHARE reference to immutable numpy array (key optimization!)
             new_exp.__dict__[attr] = val
+        elif attr == '_s':
+            # SHAP keeps values, data and names in this Slicer. The copy needs its
+            # own, or reassigning exp.values or exp.feature_names changes both.
+            # The arrays themselves stay shared, like the ones above.
+            arrays = [getattr(o, 'o', o) for o in [*vars(val).values(), *vars(val).get('_objects', {}).values()]]
+            shared = {id(a): a for a in arrays if isinstance(a, np.ndarray)}
+            new_exp.__dict__[attr] = copy.deepcopy(val, shared)
         elif attr == 'feature_names' or attr == 'output_names':
             # These are typically lists of strings - can shallow copy
             if isinstance(val, list):

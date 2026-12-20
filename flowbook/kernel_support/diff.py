@@ -167,6 +167,8 @@ from typing import Any, Dict, List, Set, Tuple, Optional
 import math
 
 # Import immutable kinds for fast path in object column comparison
+from flowbook.kernel_support.opaque import (
+    KerasModelHandler, _holds_keras_parts, _untracked, is_keras_model, keras_optimizer_state)
 from flowbook.kernel_support.deepcopy import _IMMUTABLE_INFERRED_KINDS, are_primitive_containers_equal
 
 # Object-column kinds the Series diff records directly. "mixed-integer" may
@@ -302,21 +304,8 @@ _keras_dispatch_registered = False
 
 
 def _is_keras_model(x) -> bool:
-    """Check if x is a Keras model without importing Keras.
-
-    Uses module name checking to avoid the expensive Keras import (~3s).
-    """
-    cls = type(x)
-    module = getattr(cls, '__module__', '') or ''
-    # Ensure module is a string (can be getset_descriptor for some C types)
-    if not isinstance(module, str):
-        return False
-    # Check for tensorflow.keras or standalone keras
-    return 'keras' in module and any(
-        base.__name__ in ('Model', 'Sequential')
-        for base in cls.__mro__
-        if hasattr(base, '__name__')
-    )
+    """Check if x is a Keras model (also of a user's subclass) without importing Keras."""
+    return is_keras_model(x)
 
 
 def _register_keras_dispatch_if_needed():
@@ -1575,15 +1564,10 @@ class Diff:
                     result = self._compare_series(val_a, val_b, path)
                 elif _is_keras_model(val_a):
                     # Keras model - register handler lazily to avoid expensive import
+                    # (Functional models are their own class, so call the comparison directly)
                     _register_keras_dispatch_if_needed()
-                    # Retry dispatch after registration
-                    method_name = _COMPARE_DISPATCH.get(t)
-                    if method_name is not None:
-                        method = getattr(self, method_name)
-                        result = method(val_a, val_b, path)
-                    else:
-                        # Fallback to object comparison
-                        result = self._compare_object(val_a, val_b, path)
+                    _DISPATCH_CACHE[t] = "_compare_keras_model"
+                    result = self._compare_keras_model(val_a, val_b, path)
                 elif _is_pytorch_model(val_a):
                     # PyTorch model - call comparison directly since subclasses
                     # (nn.Linear, nn.Sequential, etc.) won't match nn.Module in dispatch
@@ -3234,6 +3218,35 @@ class Diff:
                 message=f"Could not compare weights at {path}: {e}",
             )
 
+        # Compiling, and the optimizer's settings and slots, are state too
+        optimizer_a, optimizer_b = keras_optimizer_state(val_a), keras_optimizer_state(val_b)
+        if (optimizer_a is None) != (optimizer_b is None):
+            children["_compiled"] = ValueComparison(
+                status="different",
+                value1=optimizer_a is not None,
+                value2=optimizer_b is not None,
+                message=f"Model at {path} is compiled in one state only",
+            )
+        elif optimizer_a is not None:
+            config_diff = self._compare_values(optimizer_a['config'], optimizer_b['config'], f"{path}.optimizer")
+            if config_diff:
+                children["_optimizer_config"] = config_diff
+            # Keras builds the slots on first use; that alone changes nothing
+            if optimizer_a['built'] and optimizer_b['built']:
+                slots_diff = self._compare_values(
+                    optimizer_a['weights'], optimizer_b['weights'], f"{path}.optimizer.variables")
+                if slots_diff:
+                    children["_optimizer_variables"] = slots_diff
+
+        # Attributes the user added to the model or its layers
+        handler = KerasModelHandler()
+        custom_diff = self._compare_values(
+            {k: _untracked(v) for k, v in handler.get_traversable_attrs(val_a).items() if not _holds_keras_parts(v)},
+            {k: _untracked(v) for k, v in handler.get_traversable_attrs(val_b).items() if not _holds_keras_parts(v)},
+            f"{path}.custom")
+        if custom_diff:
+            children["_custom_attributes"] = custom_diff
+
         if children:
             return CompoundDiff(source_type="keras_model", children=children, truncated=False)
         return None
@@ -3457,6 +3470,12 @@ class Diff:
                 message=f"SHAP Explanation type mismatch at {path}",
             )
 
+        for attr in ('feature_names', 'output_names', 'display_data', 'instance_names'):
+            names_diff = self._compare_values(
+                getattr(val_a, attr, None), getattr(val_b, attr, None), f"{path}.{attr}")
+            if names_diff:
+                children[attr] = names_diff
+
         # POINTER COMPARISON for immutable arrays (O(1))
         # Since our deepcopy shares the immutable arrays, same pointer = same values
         values_a = getattr(val_a, 'values', None)
@@ -3469,7 +3488,7 @@ class Diff:
             data_a = getattr(val_a, 'data', None)
             data_b = getattr(val_b, 'data', None)
 
-            if base_a is base_b and data_a is data_b:
+            if base_a is base_b and data_a is data_b and not children:
                 # All key arrays are identical pointers - equal
                 return None
 
