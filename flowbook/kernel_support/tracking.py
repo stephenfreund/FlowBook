@@ -881,6 +881,11 @@ class TrackingDict(dict):
             column_writes={k: set(v) for k, v in self.column_writes.items()},
             structural_reads=struct_reads,
             structural_reads_post_col_writes=post_col_writes,
+            column_membership_reads={
+                k: v & column_rbw[k]
+                for k, v in self._column_tracker.resolve_membership_probes_to_paths().items()
+                if k in column_rbw and v & column_rbw[k]
+            },
             structural_reads_post_cols_write=post_cols_write,
             row_mutations=row_muts,
             index_mutations=index_muts,

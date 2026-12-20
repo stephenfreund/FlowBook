@@ -221,6 +221,10 @@ RecoverableMutation(W, i)  ≝  diff(preᵢ, Σ) ⊆ Wᵢ ∪ ColWᵢ
   not). Likewise `Cols(d) ▷ Cols(d)` is not counted when `d`'s column set or a
   column dtype changed before every such read. Aliases of `d` get the intersection
   over the reads they inherit. The read stays in Rᵢ for every other predicate.
+  Likewise the read of `df.c = v` on an existing column (pandas' lookup, which only
+  decides between assigning the column and setting an attribute) is not counted
+  while `c` is still a column when the cell ends (`column_membership_reads`): a rerun
+  takes the same branch. It stays in Rᵢ for the other predicates.
   Code: `_check_no_read_and_write`, `_expand_exemptions_with_aliases`.
 - **RecoverableMutation**: All mutations detected by the diff must be recoverable — either the variable was rebound (in Wᵢ) or the column was tracked (in ColWᵢ). In-place mutations not in either set are unrecoverable errors.
 

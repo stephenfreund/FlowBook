@@ -112,6 +112,16 @@ class TrackingData(BaseModel):
             "e.g., {'df': {'columns', 'shape'}, 'data[\"train\"]': {'describe'}}"
         ),
     )
+    column_membership_reads: Dict[str, Set[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Subset of column_reads_before_writes whose only read was the "
+            "membership test of a pandas attribute assignment to an existing "
+            "column (`df.c = v`), where c is still a column after the cell. "
+            "NoReadAndWrite does not count these reads; they stay in Rᵢ for "
+            "every other predicate. FORMAL_DEVELOPMENT.md §3.2."
+        ),
+    )
     structural_reads_post_col_writes: Dict[str, Set[str]] = Field(
         default_factory=dict,
         description=(

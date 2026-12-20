@@ -215,3 +215,57 @@ class TestStalenessKeepsTheRead:
         assert not nb.run("c", "df['c'] = 1\ndf.head()").has_errors()
         result_x = nb.run("x", "y = 1")
         assert "c" not in result_x.stale_cells
+
+
+class TestAttributeAssignment:
+    """``df.c = v`` on an existing column: pandas' __setattr__ looks c up only to
+    choose between assigning the column and setting an attribute, then overwrites
+    the whole column. The lookup is a membership test, recorded as a Col(df, c)
+    read (TrackingData.column_membership_reads); NoReadAndWrite does not pair it
+    with the cell's own write of c while c is still a column after the cell."""
+
+    def test_tracking_marks_membership_read(self):
+        nb = Notebook(["c"])
+        nb.td["df"] = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+        t = nb.tracking("c", "df.b = df.a + 1")
+        assert t.column_reads_before_writes == {"df": {"a", "b"}}
+        assert t.column_membership_reads == {"df": {"b"}}
+        assert t.structural_reads == {}
+
+    def test_attribute_assignment_is_clean(self):
+        assert _nrw_locations(_run_after_setup("df.b = df.a + 1")) == []
+        assert _nrw_locations(_run_after_setup("df.b = df.a + 1\ndf.head()")) == []
+
+    def test_attribute_assignment_assigns_the_column(self):
+        nb = Notebook(["s", "c"])
+        assert not nb.run("s", SETUP).has_errors()
+        nb.run("c", "df.b = df.a + 1")
+        assert list(nb.td._real_ns["df"]["b"]) == [2, 3, 4]
+
+    def test_reading_the_values_still_flagged(self):
+        assert _nrw_locations(_run_after_setup("df.b = df.b + 1")) == ["df['b']"]
+        assert _nrw_locations(_run_after_setup("y = df['b'].sum()\ndf.b = 1")) == ["df['b']"]
+
+    def test_column_gone_after_cell_still_flagged(self):
+        """A rerun finds no column b, so it sets an attribute instead."""
+        assert _nrw_locations(_run_after_setup("df.b = 1\ndel df['b']")) == ["df['b']"]
+
+    def test_new_attribute_is_not_a_column_access(self):
+        result = _run_after_setup("df.zz = [1, 2, 3]")
+        assert _nrw_locations(result) == []
+
+    def test_membership_read_stays_in_read_set(self):
+        """The cell still depends on the cell that created b."""
+        nb = Notebook(["s", "x", "c"])
+        assert not nb.run("s", SETUP).has_errors()
+        assert not nb.run("c", "df.b = df.a + 1").has_errors()
+        result_x = nb.run("x", "df['b'] = 0")
+        assert "c" in result_x.stale_cells
+
+    def test_attribute_assignment_after_reading_values_flagged(self):
+        """A read of b's values before the assignment is not a probe."""
+        assert _nrw_locations(_run_after_setup("y = df.b.sum()\ndf.b = y")) == ["df['b']"]
+
+    def test_attribute_assignment_through_alias(self):
+        result = _run_after_setup("t.b = t.a + 1", setup=SETUP + "\nt = df")
+        assert _nrw_locations(result) == []

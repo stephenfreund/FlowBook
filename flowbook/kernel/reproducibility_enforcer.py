@@ -1037,6 +1037,10 @@ class ReproducibilityEnforcer:
             tracking.structural_reads_post_col_writes,
             tracking.structural_reads, pre_checkpoint, rebound=rebound,
         )
+        expanded_membership_reads = _expand_exemptions_with_aliases(
+            tracking.column_membership_reads,
+            tracking.column_reads_before_writes, pre_checkpoint, rebound=rebound,
+        )
         expanded_post_cols_write = set(_expand_exemptions_with_aliases(
             {k: {"cols"} for k in tracking.structural_reads_post_cols_write},
             tracking.structural_reads, pre_checkpoint, rebound=rebound,
@@ -1079,6 +1083,7 @@ class ReproducibilityEnforcer:
             structural_reads=expanded_structural_reads,
             structural_reads_post_col_writes=expanded_post_col_writes,
             structural_reads_post_cols_write=expanded_post_cols_write,
+            column_membership_reads=expanded_membership_reads,
         ))
 
         # ================================================================
@@ -1984,14 +1989,23 @@ class ReproducibilityEnforcer:
         (structural_reads_post_cols_write). The read stays in Rᵢ for every
         other predicate: the rest of the column structure it observed comes
         from other cells. FORMAL_DEVELOPMENT.md §3.2, 3.13.
+
+        Likewise a Col(d, c) read that only tested whether c is a column
+        (``df.c = v``, whose pandas lookup decides between assigning the column
+        and setting an attribute) is not counted when c is still a column after
+        the cell: a rerun's lookup finds it too
+        (TrackingData.column_membership_reads).
         """
         R_i = tracking_to_readlocset(tracking, namespace, self._stable_map)
         W_i = compute_cell_write_locs(tracking, None, namespace, self._stable_map)
 
         post_col_writes = tracking.structural_reads_post_col_writes or {}
         post_cols_write = tracking.structural_reads_post_cols_write or set()
+        membership_reads = tracking.column_membership_reads or {}
 
         def counted(w: WriteLoc, r: ReadLoc) -> bool:
+            if r.type == ReadLocType.COLUMN and r.name in membership_reads.get(r.var_name(), ()):
+                return False
             if r.type == ReadLocType.COLS:
                 if w.type == WriteLocType.COL and w.name in post_col_writes.get(r.name, ()):
                     return False
@@ -1999,7 +2013,7 @@ class ReproducibilityEnforcer:
                     return False
             return write_conflicts_read(w, r)
 
-        if post_col_writes or post_cols_write:
+        if post_col_writes or post_cols_write or membership_reads:
             conflicting = frozenset(w for w in W_i if any(counted(w, r) for r in R_i))
         else:
             conflicting = wlocs_conflict_rlocs(W_i, R_i)
