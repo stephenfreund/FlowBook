@@ -508,7 +508,10 @@ this as follows (`kernel_support/column_tracking.py`, `structural_tracking.py`,
   `to_*`, `values`, `concat`, `iloc[row]`) read every column **and** `Cols(d)` (T2, CR-2).
 - A frame derived from tracked frames (`df[mask]`, `head()`, merges) is linked to
   its sources through `NDFrame.__finalize__`; a read on it is a read on the
-  sources (T1).
+  sources (T1). If it is still alive when the cell ends (`r = df[mask]`, also
+  inside a container or an object), computing it read every column it holds and
+  `Cols` of the sources (`record_kept_frames`). A temporary (`df[mask]['a'].mean()`)
+  reads only what was used. Not covered: `pd.DataFrame(df)`.
 - Element-wise updates (`loc`/`iloc`/`at`/`iat` setitem with a row selector) read
   the column as well as writing it (paper Fig. 5b, decision D-B).
 - `query`/`eval` read only the names in the expression; `apply(axis=1)` with a

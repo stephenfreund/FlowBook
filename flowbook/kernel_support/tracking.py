@@ -769,6 +769,9 @@ class TrackingDict(dict):
         from flowbook.kernel_support.memory_checkpoint import is_valid_variable_name
         from flowbook.kernel_support.models import TrackingData
 
+        with timer(key="tracking:kept_frames", message="Reads of kept frames"):
+            self._column_tracker.record_kept_frames()
+
         # Filter column reads: exclude DataFrames that were WRITTEN in this cell
         # If a variable like `total_per_day` was created in this cell, column reads
         # from it are not "reads before writes" because the whole variable is new

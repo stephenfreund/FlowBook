@@ -23,6 +23,7 @@ import ast
 import inspect
 import keyword
 import re
+import gc
 import sys
 import textwrap
 import threading
@@ -200,6 +201,8 @@ ALL_COL_READ_METHODS = (
     'iterrows', 'itertuples',
     # Row selection through pandas' own .loc
     'truncate',
+    # Results pandas does not link to their source
+    'stack',
     # Numpy conversion (np.asarray(df), np.array(df), matplotlib, sklearn)
     '__array__',
     # Binary arithmetic (df * 2, df + other, ...)
@@ -434,6 +437,10 @@ class ColumnAccessTracker:
         # d.loc[rows, cols], d.groupby(k)[cols].mean()): the list
         # fixes their column set, so reading it is not a read of the source's.
         self._columns_chosen: Set[int] = set()
+        # Derived frame key -> [(source key, source columns the result holds,
+        # does it depend on the source's column set)], as of the derivation:
+        # what the cell reads if the derived frame outlives it
+        self._contents: Dict[int, list] = {}
         # Frame key -> columns read while they did not exist (created by a
         # row-wise update, d.loc[rows, 'new'] = v)
         self._absent_columns_by_id: Dict[int, Set[str]] = {}
@@ -563,6 +570,51 @@ class ColumnAccessTracker:
             rk = self.key(result)
             if rk not in self._id_to_path:
                 self._derived.setdefault(rk, []).extend(entries)
+                held = {str(c) for c in result.columns}
+                for k, src_cols in entries:
+                    # A label no source has (a suffix, an aggregate) may come
+                    # from any column
+                    known = set().union(*(cols for _k, cols in entries))
+                    columns = src_cols if held - known else held & src_cols
+                    written = self._writes_by_id.get(k, ())
+                    own_set = bool(written) or k in self._cols_writes_by_id
+                    self._contents.setdefault(rk, []).append(
+                        (k, frozenset(columns).difference(written), not own_set))
+
+    def record_kept_frames(self) -> None:
+        """Called when the cell ends: a derived frame that is still alive
+        (``r = d[d.x > 1]``, also inside a container or object) holds the values
+        of its sources' columns, so computing it read them and, unless its
+        columns were chosen by label, the sources' column sets. A temporary
+        (``d[mask]['a'].mean()``) is gone by now and reads only what was used."""
+        if ColumnAccessTracker._suspended:
+            return
+        kept = self._kept_frames()
+        if kept and self._namespace_ref is not None:
+            bound = {self._keys.lookup(v) for v in list(dict.values(self._namespace_ref))
+                     if isinstance(v, pd.DataFrame)}
+            if not kept <= bound:
+                gc.collect()  # not bound to a variable: may be garbage in a cycle
+                kept = self._kept_frames()
+        for rk in kept:
+            self._read_contents(rk, None, set())
+
+    def _kept_frames(self) -> Set[int]:
+        return {k for k in self._contents if self._keys.is_alive(k)}
+
+    def _read_contents(self, rk: int, wanted: Optional[Set[str]], seen: set) -> None:
+        """Record what the derived frame ``rk`` took from its sources: all of
+        it, or only the columns ``wanted`` by a frame derived from it."""
+        if rk in seen or rk in self._columns_chosen:
+            return  # the selection by label has recorded its reads
+        seen.add(rk)
+        for src, columns, column_set in self._contents.get(rk, ()):
+            if wanted is not None and wanted <= columns:
+                columns = wanted
+            self._reads_by_id[src].update(columns)
+            if column_set:
+                self._cols_reads_by_id.add(src)
+            self._read_contents(src, set(columns), seen)
 
     def record_read(self, df_id: int, columns: Iterable[str], _seen=None) -> None:
         """Record column reads for a DataFrame by ID.
@@ -792,6 +844,7 @@ class ColumnAccessTracker:
         self._cols_writes_by_id.clear()
         self._derived.clear()
         self._columns_chosen.clear()
+        self._contents.clear()
         self._absent_columns_by_id.clear()
         self._suppressed_ids.clear()
 

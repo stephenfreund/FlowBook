@@ -609,3 +609,44 @@ def test_reading_underscore_is_not_a_change_of_it(notebook):
         assert not rejected(s, c), s.violations[c]
     s.run("E")
     assert rejected(s, "E")
+
+
+_KEPT = ["r = d[d['x'] > 1]", "r = d[:1]", "r = d.copy()", "r = d.sort_values('x')", "r = d.drop(columns='x')",
+         "r = {'k': d[d['x'] > 1]}", "r = d.head(1)", "r = d.reset_index()", "r = d.stack()",
+         "class O: pass\nr = O()\nr.f = d[d['x'] > 1]", "r = (lambda q: q[q.x > 1])(d)"]
+
+
+@pytest.mark.parametrize("change", ["d['new'] = 1", "d['s'] = 0.0"])
+@pytest.mark.parametrize("keep", _KEPT)
+def test_a_kept_frame_read_all_it_holds(notebook, keep, change):
+    s = notebook({"A": _FRAMES, "B": keep, "C": change})
+    for c in "AB":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+    s.run("C")
+    assert rejected(s, "C")
+
+
+@pytest.mark.parametrize("use", [
+    "r = d[d['x'] > 1]['x'].mean()",
+    "r = len(d[d['x'] > 1])",
+    "r = d.sort_values('x')['x'].tolist()",
+    "r = d[['x']].copy()",
+    "t = d[d['x'] > 1]\nr = t['x'].sum()\ndel t",
+])
+def test_a_temporary_frame_read_only_what_was_used(notebook, use):
+    s = notebook({"A": _FRAMES, "B": use, "C": "d['new'] = 1", "D": "d['s'] = 0.0"})
+    for c in "ABCD":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+
+
+def test_a_frame_kept_before_an_own_write_holds_the_old_columns(notebook):
+    s = notebook({"A": _FRAMES, "B": "r = d.copy()\nd['s'] = 0.0"})
+    s.run("A")
+    s.run("B")
+    assert rejected(s, "B")
+    s = notebook({"A": _FRAMES, "B": "d['n'] = 0\nr = d.copy()"})
+    for c in "AB":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]

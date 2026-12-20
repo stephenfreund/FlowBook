@@ -50,6 +50,10 @@ class ObjectKeys:
         """Token already assigned to obj (a live object), or None. Does not assign one."""
         return self._token_by_id.get(self._id(obj))
 
+    def is_alive(self, token: int) -> bool:
+        """Is the object that got ``token`` in this cell still alive?"""
+        return token in self._token_by_id.values()
+
     def _make_drop(self, i):
         def drop(ref):
             if self._refs.get(i) is ref:
