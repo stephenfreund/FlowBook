@@ -688,12 +688,31 @@ class TestFiles:
         assert nb.value("open('o.txt').read()") == "orig"
 
     @pytest.mark.xfail(strict=True, reason=(
-        "BUG (severe): FlowBook stores a DataFrameProvenance object in "
-        "df.attrs['_flowbook_provenance']; pyarrow JSON-serializes attrs, so "
-        "every DataFrame.to_parquet() raises TypeError under the kernel."))
+        "BUG: pandas' to_parquet calls os.path.isdir(path) before writing "
+        "(pandas/io/parquet.py:136) and the VFS records isdir/exists/stat as a "
+        "read of that path, so every to_parquet(file) is rejected as "
+        "NO_READ_AND_WRITE on its own output. (Previously hidden by the "
+        "DataFrameProvenance TypeError, fixed by removing provenance.)"))
     def test_parquet_roundtrip(self, nb):
         nb.cells(a=SETUP, b="df.to_parquet('d.parquet')", c="back = pd.read_parquet('d.parquet')")
         nb.run_all()
+        nb.assert_rerun_consistent()
+
+    def test_tracking_leaves_attrs_alone(self, nb):
+        # attrs are user metadata: tracking must add nothing to them, so
+        # concat (which keeps attrs only when all inputs' attrs are equal)
+        # and parquet round-trips preserve the user's own. Regression: a
+        # DataFrameProvenance object once lived in df.attrs, which made every
+        # to_parquet() raise TypeError and concat drop user attrs. The parquet
+        # write goes to a buffer to stay clear of the isdir-read bug above.
+        nb.cells(a=SETUP + "\ndf.attrs['units'] = 'm'\ndf2 = df.copy()",
+                 b="keys = sorted(df.attrs)\nboth = dict(pd.concat([df, df2]).attrs)",
+                 c="import io\nbuf = io.BytesIO()\ndf.to_parquet(buf)\n"
+                   "back = dict(pd.read_parquet(io.BytesIO(buf.getvalue())).attrs)")
+        nb.run_all()
+        assert nb.value("keys") == ["units"]
+        assert nb.value("both") == {"units": "m"}
+        assert nb.value("back") == {"units": "m"}
         nb.assert_rerun_consistent()
 
     def test_os_remove_is_file_write(self, nb):

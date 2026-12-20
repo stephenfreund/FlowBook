@@ -2,7 +2,7 @@
 Tests for setitem NOT producing spurious column reads.
 
 The tracked_df_setitem wrapper snapshots dtypes before/after writes for
-provenance tracking.  Previously it used df[key].dtype which triggered
+dtype-change tracking.  Previously it used df[key].dtype which triggered
 tracked_df_getitem, recording a spurious read.  After the fix, dtype
 snapshots use df.dtypes[key] which bypasses the __getitem__ patch.
 

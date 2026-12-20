@@ -66,7 +66,7 @@ log.
 | # | Severity | Finding |
 |---|---|---|
 | 1 | **Critical** | Non-string column labels wedge the kernel: no `execute_reply`, cell hangs forever |
-| 2 | **Critical** | `DataFrame.to_parquet()` always raises under the kernel |
+| 2 | ~~Critical~~ **Fixed** | `DataFrame.to_parquet()` always raises under the kernel (provenance removed) |
 | 3 | **High** | Rollback deletes variables whose class defines `__deepcopy__` (data loss) |
 | 4 | **High** | WriteBeforeRead's "ambient" exemption accepts reads of names only an edited/deleted cell wrote |
 | 5 | **High** | Rejected rerun of an edited cell clears its staleness |
@@ -86,6 +86,7 @@ log.
 | 19 | Low | `'x' in globals()` is not a read |
 | 20 | Low | Key-order-only mapping mutations (`OrderedDict.move_to_end`, pop+reinsert) are invisible |
 | 21 | Precision | `df.shape[0]` conflicts with any in-place column value write |
+| 22 | **High** | `df.to_parquet(path)` is rejected as NoReadAndWrite on its own output (VFS treats `isdir`/`exists`/`stat` as reads) |
 | L1–L3 | Limitation | Module attributes, pandas options, and global RNG state live outside the namespace |
 
 Not bugs, but worth knowing (the tests document the current behavior):
@@ -155,64 +156,50 @@ Tracking is also left active and the namespace is not rolled back.
 
 These are marked `hangs_kernel` so they give up after 8 s.
 
-## 2. `to_parquet()` always fails (Critical)
+## 2. `to_parquet()` always fails (Critical): **FIXED** by removing DataFrame provenance
 
 **Repro.**
 
 ```python
 import pandas as pd
 df2 = pd.DataFrame({'a': [1, 2]})
-df2.to_parquet('y.parquet')
+df2.to_parquet('y.parquet')   # TypeError: Object of type DataFrameProvenance is not JSON serializable
 ```
 
-The frame can be created in the same cell; it still fails.
+**Root cause.** `kernel_support/column_provenance.py` stored a
+`DataFrameProvenance` object in `df.attrs['_flowbook_provenance']`. pandas'
+pyarrow writer calls `json.dumps(df.attrs)` without catching errors
+(`pandas/io/parquet.py:193`), so it raised. Keeping the object in `attrs`
+also caused three further problems:
 
-**Observed.** `TypeError: Object of type DataFrameProvenance is not JSON
-serializable`. Pandas also warns "Could not serialize pd.DataFrame.attrs".
+- `to_feather` and `pa.Table.from_pandas` silently dropped all attrs,
+  including the user's own.
+- `pd.concat` / `merge` dropped the user's attrs as well, because pandas
+  keeps attrs on a combined result only when every input's attrs compare
+  equal (`generic.py:6166`), and the provenance object had no `__eq__`.
+- pandas' `__finalize__` deep-copied the object on almost every operation:
+  `w.head()` on a 500-column frame went from 19.6µs to 35.6µs.
 
-**Root cause.** Provenance tracking stores a `DataFrameProvenance` object in
-`df.attrs['_flowbook_provenance']` (`kernel_support/column_provenance.py:35`,
-`_provenance_store`). pandas' pyarrow writer does
-`json.dumps(df.attrs)` **unguarded** (`pandas/io/parquet.py:193`, pandas
-3.0.5), so it raises. pyarrow's own metadata builder
-(`pyarrow/pandas_compat.py:280`) guards the same call. That path is hit by
-`to_feather` and `pa.Table.from_pandas`, which therefore only emit the
-"Could not serialize pd.DataFrame.attrs" warning and drop *all* attrs,
-including the user's own.
+**Why removal rather than a workaround.** Nothing reads the provenance. It
+is a leftover from an earlier design in which the enforcer's
+`_inject_structural_writes()` used it to add structural writes that a
+checkpoint diff misses on re-execution. That job moved to operation-time
+`TrackingData`. After the move, provenance was kept "for reporting only",
+but no reporting was ever built. Neither the kernel protocol nor the
+frontend uses it, and the only reader was its own unit test.
 
-**Proposed change (smallest).** Strip FlowBook's key for the duration of the
-serializing call and put the same object back afterwards:
+**Change.**
+- Deleted `column_provenance.py` and its tests.
+- Dropped the `DataFrameProvenanceTracker.record_*` calls in
+  `column_tracking.py` and `tracking.py`. Each sat next to the
+  `TrackingData` call the enforcer actually uses, and those calls are kept.
+- Renamed `_wrap_inplace_for_provenance` to `_wrap_inplace_structural`.
+- Fixed a stale enforcer docstring.
 
-```python
-@contextmanager
-def _without_provenance(df):
-    store = df.attrs
-    prov = store.pop(PROVENANCE_KEY, _MISSING)
-    try:
-        yield
-    finally:
-        if prov is not _MISSING:
-            store[PROVENANCE_KEY] = prov
-```
-
-- Wrap `DataFrame.to_parquet` and `DataFrame.to_feather` with it, plus
-  `pyarrow.Table.from_pandas` if pyarrow is importable, since that call is
-  the common choke point.
-- Nothing needs to travel through the file. A frame read back from disk is a
-  new object, and `DataFrameProvenanceTracker._get_or_create` attaches
-  fresh provenance the first time a cell writes it.
-- The user's own attrs now round-trip instead of being dropped.
-- The wrapper must not record a write: restoring the identical object leaves
-  the frame unchanged.
-- cudf.pandas proxies keep provenance outside `attrs`, so they are
-  unaffected.
-
-The longer-term option is to keep provenance out of `attrs` altogether, in a
-side table keyed like the column tracker's `_id_to_path`. `attrs` are visible
-to user code (`df.attrs`, `print(df.attrs)`) and are copied by pandas'
-`__finalize__` into every derived frame.
-
-**Test.** `test_pandas.py::TestFiles::test_parquet_roundtrip`
+**Tests.**
+- `test_pandas.py::TestFiles::test_parquet_roundtrip` (no longer xfail).
+- New: `test_pandas.py::TestFiles::test_tracking_leaves_attrs_alone`
+  (attrs untouched; `concat` and parquet preserve user attrs).
 
 ## 3. Rollback deletes variables whose class defines `__deepcopy__` (High: data loss)
 
@@ -614,6 +601,54 @@ should conflict with a `shape` read, as already happens for `len`.
 
 **Test.** `test_pandas.py::test_row_structure_read_unaffected_by_value_write[nrows]`
 
+## 22. `to_parquet(path)` reads and writes its own output (High)
+
+Found after #2 was fixed: the TypeError had been hiding it.
+
+**Repro.**
+
+```python
+# @A
+import pandas as pd
+df = pd.DataFrame({'a': [1, 2]})
+# @B
+df.to_parquet('d.parquet')
+```
+
+**Observed.** @B is rejected:
+
+```
+ReproducibilityError: Cell @B reads and writes the same locations: File(.../d.parquet)
+reads=[..., 'file:.../d.parquet']  writes=['file:.../d.parquet']
+```
+
+Saving a frame to parquet, a very common last cell, is therefore impossible.
+
+**Root cause.** Before writing, pandas checks whether the target is a
+dataset directory: `not os.path.isdir(path)` (`pandas/io/parquet.py:136`,
+and `:384` on read). The VFS patches `os.path.isdir`, `isfile`, `exists`,
+`stat`, `getsize` and `getmtime` to call `_track_read`
+(`virtual_fs.py:521–545`, `:830–856`), so the probe counts as a read of the
+same path the cell then writes. Any library that checks a path before
+writing it hits the same problem.
+
+**Proposed change.** Treat metadata probes as a separate, weaker kind of
+access. Options, from least to most invasive:
+
+1. Do not record a probe as a read when the same cell later opens the path
+   for writing with truncation (`w`/`wb`, `O_TRUNC`). In that case the
+   result cannot depend on the old content.
+2. Record probes as `FileMeta(path)` reads that conflict only with writes
+   that change existence or type (create/remove/rename/mkdir), not with
+   content overwrites of an existing file.
+
+Option 1 is a few lines in `_track_read`/`_track_write`: keep probe paths in
+a separate set and drop those the cell overwrites. A true
+read-modify-write such as `open(p).read()` followed by `open(p, 'w')` still
+uses `open` and is still caught.
+
+**Test.** `test_pandas.py::TestFiles::test_parquet_roundtrip`
+
 ## Limitations confirmed (documented, not necessarily to fix)
 
 - **L1. Module attributes** (`math.counter += 1`). Modules are never
@@ -630,9 +665,9 @@ its test will start XPASSing.
 
 ## Suggested order of work
 
-1. **#1 and #2.** They break ordinary notebooks outright (hang / exception).
+1. **#1.** It breaks ordinary notebooks outright: the cell hangs. (#2 is fixed.)
 2. **#3.** Data loss.
-3. **#4, #5, #6, #7, #8.** Silent violations of the core guarantee; each is
+3. **#22**, so notebooks can save parquet again, then **#4, #5, #6, #7, #8**. Silent violations of the core guarantee; each is
    a few lines in one function.
 4. The remaining Medium items, mostly tracker coverage gaps (#9–#17).
 5. The Low and Precision items.

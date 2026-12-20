@@ -311,10 +311,6 @@ class TrackingDict(dict):
                 if not _is_ipython_result_var(key):
                     self._column_tracker.register_df(value, key)
                     self._structural_tracker.register(value, key)
-                    # Record provenance: all columns attributed to current cell
-                    if self._column_tracker._cell_id is not None:
-                        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-                        DataFrameProvenanceTracker.record_var_write(value, self._column_tracker._cell_id)
             elif _is_series(value):
                 if not _is_ipython_result_var(key):
                     self._structural_tracker.register(value, key)
@@ -674,7 +670,7 @@ class TrackingDict(dict):
 
         Args:
             cell_id: The ID of the cell being executed. Passed to column
-                tracker for provenance recording.
+                tracker, which records structural mutations only while a cell is active.
         """
         # Reset tracking state for new cell
         with timer(key="tracking:reset", message="Track reset"):
@@ -721,7 +717,7 @@ class TrackingDict(dict):
 
         Args:
             cell_id: The ID of the cell being executed. Passed through to
-                column tracker for provenance recording.
+                column tracker, which records structural mutations only while a cell is active.
 
         Yields:
             None - execute your code inside the with block

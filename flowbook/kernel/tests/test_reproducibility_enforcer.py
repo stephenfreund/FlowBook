@@ -6150,12 +6150,8 @@ class TestForwardContaminationStructuralRead:
         )
 
         # C first run: df['x'] = 5 (Col — new column)
-        # Simulate provenance: A created {name, age, score}, C creates {x}
-        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
         df_after_c1 = df_orig.copy()
-        DataFrameProvenanceTracker.record_var_write(df_after_c1, "a")  # inherits A's columns
         df_after_c1["x"] = 5
-        DataFrameProvenanceTracker.record_column_write(df_after_c1, "x", "c")  # C adds x
         self._save_pre_checkpoint("c", {"df": df_orig})
         ns_c1 = {"df": df_after_c1}
         self.sdc.check(
@@ -6170,7 +6166,6 @@ class TestForwardContaminationStructuralRead:
         )
 
         # C second run: df['x'] = 5 again (Col — column already exists)
-        # Provenance persists: x still originated from "c" (first writer wins)
         df_after_c2 = df_after_c1.copy()
         df_after_c2["x"] = 5
         self._save_pre_checkpoint("c", {"df": df_after_c1})
@@ -6213,8 +6208,8 @@ class TestForwardContaminationStructuralRead:
         assert result_b.errors[0].error_type == ErrorType.NO_READ_BEFORE_WRITE
 
 
-class TestStructuralProvenanceIntegration:
-    """Integration tests for structural provenance via df.attrs.
+class TestStructuralReexecutionIntegration:
+    """Integration tests for structural writes recorded at operation time.
 
     Tests that the enforcer correctly detects violations involving structural
     changes (column deletion, row mutation, index mutation, dtype change) even
@@ -6253,10 +6248,9 @@ class TestStructuralProvenanceIntegration:
         """A creates df(a,b,c), C deletes col b (re-exec), B reads df.shape.
 
         On re-execution, diff sees no change (col already deleted). But
-        provenance records C as first deleter of 'b'. Col ▷ Attr(shape) = true.
+        TrackingData records the deletion at operation time. Col ▷ Attr(shape) = true.
         """
         import pandas as pd
-        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
 
         df_orig = pd.DataFrame({"a": [1], "b": [2], "c": [3]})
 
@@ -6265,14 +6259,12 @@ class TestStructuralProvenanceIntegration:
 
         # C first run: del df['b']
         df_after_c = df_orig.copy()
-        DataFrameProvenanceTracker.record_var_write(df_after_c, "a")
         del df_after_c["b"]
-        DataFrameProvenanceTracker.record_column_delete(df_after_c, "b", "c")
         self._run_cell("c", {"df": df_orig}, {"df": df_after_c},
                         make_tracking(reads={"df"}, writes=set(), column_reads={"df": set()}, column_writes={"df": set()}))
 
         # C re-execution: del df['b'] again — diff sees no ColumnRemoved this time
-        # Tracking records the column deletion at operation time (no provenance needed)
+        # Tracking records the column deletion at operation time
         df_after_c2 = df_after_c.copy()
         self._save_pre("c", {"df": df_after_c})
         result_c2 = self.sdc.check(
@@ -6302,7 +6294,6 @@ class TestStructuralProvenanceIntegration:
         Rows ▷ Attr(shape) = true.
         """
         import pandas as pd
-        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
 
         df_orig = pd.DataFrame({"a": [1, 2]})
 
@@ -6311,14 +6302,12 @@ class TestStructuralProvenanceIntegration:
 
         # C first run: df.loc[2] = [3] — adds a row
         df_after_c = df_orig.copy()
-        DataFrameProvenanceTracker.record_var_write(df_after_c, "a")
         df_after_c.loc[2] = [3]
-        DataFrameProvenanceTracker.record_row_mutation(df_after_c, "c")
         self._run_cell("c", {"df": df_orig}, {"df": df_after_c},
                         make_tracking(reads={"df"}, writes=set(), column_reads={"df": set()}, column_writes={"df": set()}))
 
         # C re-execution: same row mutation — diff sees no change (already has 3 rows)
-        # Tracking records the row mutation at operation time (no provenance needed)
+        # Tracking records the row mutation at operation time
         df_after_c2 = df_after_c.copy()
         self._save_pre("c", {"df": df_after_c})
         self.sdc.check(
@@ -6347,7 +6336,6 @@ class TestStructuralProvenanceIntegration:
         Attr(index) ▷ Attr(index) = true.
         """
         import pandas as pd
-        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
 
         df_orig = pd.DataFrame({"a": [1, 2, 3]})
 
@@ -6356,14 +6344,12 @@ class TestStructuralProvenanceIntegration:
 
         # C first run: df.index = [10, 20, 30]
         df_after_c = df_orig.copy()
-        DataFrameProvenanceTracker.record_var_write(df_after_c, "a")
         df_after_c.index = [10, 20, 30]
-        DataFrameProvenanceTracker.record_index_mutation(df_after_c, "c")
         self._run_cell("c", {"df": df_orig}, {"df": df_after_c},
                         make_tracking(reads={"df"}, writes=set(), column_reads={"df": set()}, column_writes={"df": set()}))
 
         # C re-execution: df.index = [10, 20, 30] again — diff sees no change
-        # Tracking records the index mutation at operation time (no provenance needed)
+        # Tracking records the index mutation at operation time
         df_after_c2 = df_after_c.copy()
         self._save_pre("c", {"df": df_after_c})
         self.sdc.check(
@@ -6392,7 +6378,6 @@ class TestStructuralProvenanceIntegration:
         Attr(dtypes) ▷ Attr(dtypes) = true.
         """
         import pandas as pd
-        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
 
         df_orig = pd.DataFrame({"x": ["1", "2", "3"]})
 
@@ -6401,9 +6386,7 @@ class TestStructuralProvenanceIntegration:
 
         # C first run: df['x'] = df['x'].astype(int)
         df_after_c = df_orig.copy()
-        DataFrameProvenanceTracker.record_var_write(df_after_c, "a")
         df_after_c["x"] = df_after_c["x"].astype(int)
-        DataFrameProvenanceTracker.record_dtype_change(df_after_c, "x", "c")
         self._run_cell("c", {"df": df_orig}, {"df": df_after_c},
                         make_tracking(reads={"df"}, writes=set(), column_reads={"df": {"x"}}, column_writes={"df": {"x"}}))
 
@@ -6435,7 +6418,6 @@ class TestStructuralProvenanceIntegration:
         Col ▷ Cols = true — column writes conflict with column-structure reads.
         """
         import pandas as pd
-        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
 
         df_orig = pd.DataFrame({"a": [1, 2, 3]})
 
@@ -6444,7 +6426,6 @@ class TestStructuralProvenanceIntegration:
 
         # C: df['a'] = df['a'] * 2 — modifies existing column (Col)
         df_after_c = df_orig.copy()
-        DataFrameProvenanceTracker.record_var_write(df_after_c, "a")
         df_after_c["a"] = df_after_c["a"] * 2
         self._run_cell("c", {"df": df_orig}, {"df": df_after_c},
                         make_tracking(reads={"df"}, writes=set(), column_reads={"df": {"a"}}, column_writes={"df": {"a"}}))

@@ -110,7 +110,7 @@ def _key_label_strings(key) -> list:
 
 # Recording logic shared by the pandas DataFrame patches below and the
 # cudf.pandas proxy DataFrame patches in cudf_compat, so both record the same
-# reads, writes, dtype changes, deletions and provenance.
+# reads, writes, dtype changes and deletions.
 
 def _names_columns(key, df) -> bool:
     """Is ``key`` a list of column labels (as opposed to a row mask, a slice or a callable)?
@@ -154,11 +154,6 @@ def _record_df_setitem_before(tracker: "ColumnAccessTracker", df, key) -> dict:
     str_keys = _key_label_strings(key)
     if str_keys:
         tracker.record_write(tracker.key(df), str_keys)
-        # Record column provenance (first writer wins)
-        if tracker._cell_id is not None:
-            from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-            for k in str_keys:
-                DataFrameProvenanceTracker.record_column_write(df, k, tracker._cell_id)
     return old_dtypes
 
 
@@ -166,19 +161,15 @@ def _record_df_setitem_after(tracker: "ColumnAccessTracker", df, old_dtypes: dic
     """Record dtype changes made by ``df[key] = ...``."""
     if tracker._cell_id is None or not old_dtypes:
         return
-    from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
     new_dtypes = df.dtypes
     for col, old_dt in old_dtypes.items():
         if col in df.columns and new_dtypes[col] != old_dt:
-            DataFrameProvenanceTracker.record_dtype_change(df, col, tracker._cell_id)
             tracker.record_dtype_change(tracker.key(df), col)
 
 
 def _record_df_delitem(tracker: "ColumnAccessTracker", df, key) -> None:
     """Record the column deletion of ``del df[key]``."""
-    from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
     for k in _column_label_strings(key):
-        DataFrameProvenanceTracker.record_column_delete(df, k, tracker._cell_id)
         tracker.record_column_deletion(tracker.key(df), k)
 
 
@@ -415,7 +406,7 @@ class ColumnAccessTracker:
         # Mapping from GroupBy object id -> source DataFrame id
         # Used for cudf compatibility where gb.obj may not be accessible
         self._groupby_to_df: Dict[int, int] = {}
-        # Current cell ID (set during activate, used for column provenance)
+        # Current cell ID (set during activate; gates operation-time structural recording)
         self._cell_id: Optional[str] = None
         # Structural mutation tracking (recorded at operation time)
         self._row_mutations_by_id: Set[int] = set()
@@ -472,8 +463,8 @@ class ColumnAccessTracker:
         Very fast (~0.1µs) - just sets a thread-local pointer.
 
         Args:
-            cell_id: The ID of the cell being executed. Used for column
-                provenance tracking (recording which cell created each column).
+            cell_id: The ID of the cell being executed. Structural mutations
+                are only recorded while a cell is active.
         """
         self._cell_id = cell_id
         self._ensure_patches_installed()
@@ -915,9 +906,6 @@ class ColumnAccessTracker:
             if tracker is not None:
                 for col_name in _column_label_strings(column):
                     tracker.record_write(tracker.key(df), [col_name])
-                    if tracker._cell_id is not None:
-                        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-                        DataFrameProvenanceTracker.record_column_write(df, col_name, tracker._cell_id)
             return original_df_insert(df, loc, column, value, allow_duplicates=allow_duplicates)
 
         pd.DataFrame.insert = tracked_df_insert
@@ -946,7 +934,7 @@ class ColumnAccessTracker:
                 cols = [columns] if isinstance(columns, str) else list(columns)
                 tracker.record_read(tracker.key(df), cols)
 
-            # Snapshot state for provenance detection on inplace drops
+            # Snapshot state to detect structural effects of inplace drops
             pre_len = None
             pre_cols = None
             if inplace and tracker is not None and tracker._cell_id is not None:
@@ -957,16 +945,12 @@ class ColumnAccessTracker:
                                    columns=columns, level=level, inplace=inplace, errors=errors)
 
             if pre_len is not None:
-                from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-                cell_id = tracker._cell_id
-                # Row drop provenance
+                # Row drop
                 if len(df) != pre_len:
-                    DataFrameProvenanceTracker.record_row_mutation(df, cell_id)
                     tracker.record_row_mutation(tracker.key(df))
-                # Column deletion provenance
+                # Column deletion
                 post_cols = set(str(c) for c in df.columns)
                 for col in pre_cols - post_cols:
-                    DataFrameProvenanceTracker.record_column_delete(df, col, cell_id)
                     tracker.record_column_deletion(tracker.key(df), col)
 
             return result
@@ -1044,8 +1028,6 @@ class ColumnAccessTracker:
                 if pre_len is not None:
                     df = loc_indexer.obj
                     if len(df) != pre_len:
-                        from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-                        DataFrameProvenanceTracker.record_row_mutation(df, tracker._cell_id)
                         tracker.record_row_mutation(tracker.key(df))
 
             _LocIndexer.__setitem__ = tracked_loc_setitem
@@ -1295,8 +1277,6 @@ class ColumnAccessTracker:
             if tracker is None or tracker._cell_id is None:
                 return original_set_axis(df_self, axis, labels)
             if axis == 1:
-                from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-                DataFrameProvenanceTracker.record_index_mutation(df_self, tracker._cell_id)
                 tracker.record_index_mutation(tracker.key(df_self))
                 return original_set_axis(df_self, axis, labels)
             with suspend_column_tracking():
@@ -1316,12 +1296,12 @@ class ColumnAccessTracker:
 
         pd.DataFrame._set_axis = patched_set_axis
 
-        # ========== Inplace method provenance wrapper ==========
+        # ========== Inplace method structural wrapper ==========
         # Wraps DataFrame methods that accept inplace=True to detect
         # row mutations, index mutations, and dtype changes.
         import functools
 
-        def _wrap_inplace_for_provenance(original, method_name):
+        def _wrap_inplace_structural(original, method_name):
             @functools.wraps(original)
             def wrapper(df_self, *args, inplace=False, **kwargs):
                 tracker = ColumnAccessTracker._get_active_tracker()
@@ -1352,18 +1332,13 @@ class ColumnAccessTracker:
 
                 # Record OUTSIDE the suspension blocks — the record_* methods
                 # are no-ops while suspended.
-                from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
-                cell_id = tracker._cell_id
                 df_id = tracker.key(df_self)
                 if len_changed:
-                    DataFrameProvenanceTracker.record_row_mutation(df_self, cell_id)
                     tracker.record_row_mutation(df_id)
                 if index_changed:
-                    DataFrameProvenanceTracker.record_index_mutation(df_self, cell_id)
                     tracker.record_index_mutation(df_id)
                 for col in post_dtypes:
                     if col in pre_dtypes and pre_dtypes[col] != post_dtypes[col]:
-                        DataFrameProvenanceTracker.record_dtype_change(df_self, col, cell_id)
                         tracker.record_dtype_change(df_id, col)
                 if post_cols != pre_cols:
                     # The column set changed (rename(columns=..., inplace=True)):
@@ -1387,12 +1362,10 @@ class ColumnAccessTracker:
             original = getattr(pd.DataFrame, method_name, None)
             if original is None:
                 continue
-            key = f'DataFrame.{method_name}_provenance'
             # Only save original if not already saved by an earlier patch
             if f'DataFrame.{method_name}' not in self._original_methods:
                 self._original_methods[f'DataFrame.{method_name}'] = original
-            self._original_methods[key] = original
-            wrapped = _wrap_inplace_for_provenance(
+            wrapped = _wrap_inplace_structural(
                 self._original_methods[f'DataFrame.{method_name}'], method_name
             )
             setattr(pd.DataFrame, method_name, wrapped)

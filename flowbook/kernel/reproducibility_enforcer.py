@@ -1562,9 +1562,8 @@ class ReproducibilityEnforcer:
         Prefers diff-based WriteLocSet (from typed_changes) when available
         for column-level precision, falls back to tracking-based writes.
 
-        Uses df.attrs provenance to inject structural WriteLocs (Rows,
-        Attr(index), Attr(dtypes)) that checkpoint diffs
-        miss on re-execution, ensuring structural conflicts are detected.
+        Structural writes (Cols, Rows) that checkpoint diffs miss on
+        re-execution come from operation-time TrackingData, not the diff.
         """
         R_i = tracking_to_readlocset(tracking, namespace, self._stable_map)
         if not R_i:
