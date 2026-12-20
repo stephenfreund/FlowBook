@@ -273,7 +273,7 @@ from flowbook.kernel.change_detector import (
     compute_cell_write_locs,
 )
 from flowbook.kernel.locations import (
-    WriteLoc, WriteLocType, WriteLocSet, ReadLocSet, ReadLocType,
+    ReadLoc, WriteLoc, WriteLocType, WriteLocSet, ReadLocSet, ReadLocType,
     write_conflicts_read,
     wlocs_conflict_rlocs, wlocs_conflict_wlocs,
     write_conflicts_write, write_covers_write,
@@ -569,6 +569,36 @@ _DISPLAY_NAMES = frozenset({"_", "__", "___"})
 def _is_ipython_history_name(name: str) -> bool:
     """IPython's output/input history names (``_``, ``__``, ``_i3``, ``_5``, ``Out``)."""
     return bool(_IPYTHON_HISTORY_RE.match(name))
+
+
+def _expand_exemptions_with_aliases(
+    exempt: Dict[str, Set[str]],
+    reads: Dict[str, Set[str]],
+    pre_checkpoint,
+    rebound: Optional[Set[str]] = None,
+) -> Dict[str, Set[str]]:
+    """
+    Expand a NoReadAndWrite exemption map (TrackingData.structural_reads_post_col_writes)
+    the way _expand_var_set_dict_with_aliases expands the reads it qualifies
+    (structural_reads).
+
+    A key of reads keeps its own set. Any other alias gets the INTERSECTION of
+    the sets of the keys it aliases (where the reads take the union): a column
+    is exempt for an alias only if it is exempt for every read the alias inherits.
+    """
+    result: Dict[str, Set[str]] = {k: set(exempt.get(k, ())) for k in reads}
+    inherited: Dict[str, Set[str]] = {}
+    for k in reads:
+        own = set(exempt.get(k, ()))
+        aliases = _expand_var_set_dict_with_aliases(
+            {k: set()}, pre_checkpoint, rebound=rebound,
+        ).keys()
+        for alias in aliases:
+            if alias in reads:
+                continue
+            inherited[alias] = inherited[alias] & own if alias in inherited else own
+    result.update(inherited)
+    return {k: v for k, v in result.items() if v}
 
 
 class ReproducibilityEnforcer:
@@ -1003,8 +1033,21 @@ class ReproducibilityEnforcer:
             {k: set(v) for k, v in tracking.structural_reads.items()},
             pre_checkpoint, rebound=rebound,
         )
+        expanded_post_col_writes = _expand_exemptions_with_aliases(
+            tracking.structural_reads_post_col_writes,
+            tracking.structural_reads, pre_checkpoint, rebound=rebound,
+        )
+        expanded_membership_reads = _expand_exemptions_with_aliases(
+            tracking.column_membership_reads,
+            tracking.column_reads_before_writes, pre_checkpoint, rebound=rebound,
+        )
+        expanded_post_cols_write = set(_expand_exemptions_with_aliases(
+            {k: {"cols"} for k in tracking.structural_reads_post_cols_write},
+            tracking.structural_reads, pre_checkpoint, rebound=rebound,
+        ))
 
-        # Module rebindings to the identical object (a re-executed import):
+        # Module, class and function rebindings to the identical object (a
+        # re-executed import):
         #   - an earlier cell already writes the name → not a write of this
         #     cell at all (that cell is the importer; nothing changed);
         #   - this cell was the recorded writer → still its write for the
@@ -1038,6 +1081,9 @@ class ReproducibilityEnforcer:
             column_reads_before_writes=expanded_column_reads,
             column_writes=expanded_column_writes,
             structural_reads=expanded_structural_reads,
+            structural_reads_post_col_writes=expanded_post_col_writes,
+            structural_reads_post_cols_write=expanded_post_cols_write,
+            column_membership_reads=expanded_membership_reads,
         ))
 
         # ================================================================
@@ -1932,11 +1978,44 @@ class ReproducibilityEnforcer:
         Diff-derived changes are deliberately excluded: an untracked
         in-place mutation is RecoverableMutation's domain, and flagging it
         here too would double-report the same root cause.
+
+        A Cols(d) read made after the cell wrote column c of d
+        (``df['c'] = v; df.head()``) observed the cell's own write of c, not c's
+        prior membership, so the pair Col(d, c) ▷ Cols(d) is not counted when c
+        was written before every Cols(d) read of d
+        (TrackingData.structural_reads_post_col_writes); likewise Cols(d) ▷
+        Cols(d) when d's column set or a dtype changed before every such read
+        (structural_reads_post_cols_write). The read stays in Rᵢ for every
+        other predicate: the rest of the column structure it observed comes
+        from other cells. FORMAL_DEVELOPMENT.md §3.2, 3.13.
+
+        Likewise a Col(d, c) read that only tested whether c is a column
+        (``df.c = v``, whose pandas lookup decides between assigning the column
+        and setting an attribute) is not counted when c is still a column after
+        the cell: a rerun's lookup finds it too
+        (TrackingData.column_membership_reads).
         """
         R_i = tracking_to_readlocset(tracking, namespace, self._stable_map)
         W_i = compute_cell_write_locs(tracking, None, namespace, self._stable_map)
 
-        conflicting = wlocs_conflict_rlocs(W_i, R_i)
+        post_col_writes = tracking.structural_reads_post_col_writes or {}
+        post_cols_write = tracking.structural_reads_post_cols_write or set()
+        membership_reads = tracking.column_membership_reads or {}
+
+        def counted(w: WriteLoc, r: ReadLoc) -> bool:
+            if r.type == ReadLocType.COLUMN and r.name in membership_reads.get(r.var_name(), ()):
+                return False
+            if r.type == ReadLocType.COLS:
+                if w.type == WriteLocType.COL and w.name in post_col_writes.get(r.name, ()):
+                    return False
+                if w.type == WriteLocType.COLS and r.name in post_cols_write:
+                    return False
+            return write_conflicts_read(w, r)
+
+        if post_col_writes or post_cols_write or membership_reads:
+            conflicting = frozenset(w for w in W_i if any(counted(w, r) for r in R_i))
+        else:
+            conflicting = wlocs_conflict_rlocs(W_i, R_i)
         if conflicting:
             locations = sorted(w.display_name() for w in conflicting)
             cell_alpha = self._cell_id_to_alpha(cell_id)

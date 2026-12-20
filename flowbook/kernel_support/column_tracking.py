@@ -27,6 +27,7 @@ import gc
 import sys
 import textwrap
 import threading
+import weakref
 import types
 from contextlib import contextmanager
 import numpy as np
@@ -35,7 +36,7 @@ import pandas as pd
 # import returns a proxy class, which has no __finalize__
 from pandas.core.generic import NDFrame
 from pandas._libs import lib
-from typing import Dict, Set, Iterable, Tuple, Optional, Generator, Any
+from typing import Dict, FrozenSet, Set, Iterable, Tuple, Optional, Generator, Any
 from collections import defaultdict
 
 from flowbook.util.output import log, error, timer
@@ -251,6 +252,29 @@ def _is_primitive_tuple(t: tuple) -> bool:
 _thread_local = threading.local()
 
 
+def _setattr_assigns_column(df, name) -> bool:
+    """Whether pandas' NDFrame.__setattr__(df, name, v) assigns column name.
+
+    Mirrors its branches: a real attribute, an internal name, a metadata name
+    or an accessor is set as an attribute; otherwise an existing column is
+    assigned (df[name] = v). Structural tracking is suspended: df._info_axis
+    reads df.columns, which is pandas' lookup, not the cell's.
+    """
+    if not isinstance(name, str):
+        return False
+    try:
+        object.__getattribute__(df, name)
+        return False
+    except AttributeError:
+        pass
+    if name in df._internal_names_set or name in df._metadata or name in df._accessors:
+        return False
+    from flowbook.kernel_support.structural_tracking import suspend_structural_tracking
+    with suspend_structural_tracking():
+        info = df._info_axis
+        return info._can_hold_identifiers_and_holds_name(name) and name in info
+
+
 @contextmanager
 def _reads_suppressed(tracker: "ColumnAccessTracker", df):
     """Do not record reads of ``df`` (writes still recorded) in the block."""
@@ -366,6 +390,22 @@ def _setitem_target(key, df, extract) -> Tuple[list, bool]:
     return [str(c) for c in cols], not full
 
 
+# What a cell had written of a DataFrame when it read the frame's column set:
+# (columns written or deleted, whether its column set or a dtype changed).
+# Kept per frame as the meet over all its Cols(d) reads, so NoReadAndWrite can
+# tell a read that saw the cell's own writes from one that came before them
+# (FORMAL_DEVELOPMENT.md §3.2, 3.13).
+WrittenNote = Tuple[FrozenSet[str], bool]
+NOTHING_WRITTEN: WrittenNote = (frozenset(), False)
+
+
+def meet_written(prev: Optional[WrittenNote], cur: WrittenNote) -> WrittenNote:
+    """What was written at both reads (prev None: cur is the first read)."""
+    if prev is None:
+        return cur
+    return prev[0] & cur[0], prev[1] and cur[1]
+
+
 class ColumnAccessTracker:
     """Tracks DataFrame column access via monkey-patching.
 
@@ -398,6 +438,11 @@ class ColumnAccessTracker:
         self._keys = ObjectKeys()
         self._reads_by_id: Dict[int, Set[str]] = defaultdict(set)
         self._writes_by_id: Dict[int, Set[str]] = defaultdict(set)
+        # Columns whose only reads-before-writes were the membership test of a
+        # pandas attribute assignment (df.c = v on an existing column c), with
+        # a weak reference to the frame (see record_membership_probe())
+        self._probe_reads_by_id: Dict[int, Set[str]] = defaultdict(set)
+        self._probe_frames: Dict[int, Any] = {}
         self._id_to_path: Dict[int, str] = {}
         self._original_methods: Dict[str, Any] = {}
         self._installed = False
@@ -416,6 +461,9 @@ class ColumnAccessTracker:
         # Frames whose column SET was read (whole-frame readers: print,
         # reductions, to_*): Cols(d) reads (T2)
         self._cols_reads_by_id: Set[int] = set()
+        # Per frame with a Cols(d) read: what the cell had already written of it
+        # at every such read (meet_written)
+        self._cols_read_after: Dict[int, WrittenNote] = {}
         # Frames whose column set this cell changed in place (rename of columns,
         # ...): Cols(d) writes (CR-3)
         self._cols_writes_by_id: Set[int] = set()
@@ -568,9 +616,8 @@ class ColumnAccessTracker:
                     known = set().union(*(cols for _k, cols in entries))
                     columns = src_cols if held - known else held & src_cols
                     written = self._writes_by_id.get(k, ())
-                    own_set = bool(written) or k in self._cols_writes_by_id
                     self._contents.setdefault(rk, []).append(
-                        (k, frozenset(columns).difference(written), not own_set))
+                        (k, frozenset(columns).difference(written), self._written_so_far(k)))
 
     def record_kept_frames(self) -> None:
         """Called when the cell ends: a derived frame that is still alive
@@ -599,12 +646,13 @@ class ColumnAccessTracker:
         if rk in seen or rk in self._columns_chosen:
             return  # the selection by label has recorded its reads
         seen.add(rk)
-        for src, columns, column_set in self._contents.get(rk, ()):
+        for src, columns, note in self._contents.get(rk, ()):
             if wanted is not None and wanted <= columns:
                 columns = wanted
             self._reads_by_id[src].update(columns)
-            if column_set:
-                self._cols_reads_by_id.add(src)
+            # Deriving the frame read the source's column set; after the cell's
+            # own column writes that read observed them (note, taken then)
+            self._note_cols_read(src, note)
             self._read_contents(src, set(columns), seen)
 
     def record_read(self, df_id: int, columns: Iterable[str], _seen=None) -> None:
@@ -619,8 +667,11 @@ class ColumnAccessTracker:
         written = self._writes_by_id[df_id]
         # Only reads before writes count (and propagate to sources)
         columns = [c for c in columns if c not in written]
+        probes = self._probe_reads_by_id.get(df_id)
         for col in columns:
             self._reads_by_id[df_id].add(col)
+            if probes:
+                probes.discard(col)  # a real read of the values
         sources = self._derived.get(df_id)
         if sources and columns:
             seen = _seen or set()
@@ -633,6 +684,53 @@ class ColumnAccessTracker:
                     mapped |= {str(col)} if str(col) in src_cols else set(src_cols)
                 if mapped:
                     self.record_read(src_id, mapped, seen)
+
+    def record_membership_probe(self, df, col: str) -> None:
+        """Record the read of ``df.col = v`` for an existing column col.
+
+        pandas' NDFrame.__setattr__ looks the name up (getattr -> df[col]) only
+        to decide whether to assign the column or set a plain attribute, then
+        overwrites the whole column. The cell depends on whether col is a
+        column, not on its values. Recorded as a column read-before-write (so
+        ordering and staleness see it), and also as a probe unless the cell
+        read col's values before.
+        """
+        df_id = self.key(df)
+        if ColumnAccessTracker._suspended or df_id in self._suppressed_ids:
+            return
+        if col in self._writes_by_id[df_id]:
+            return
+        if col not in self._reads_by_id[df_id] or col in self._probe_reads_by_id[df_id]:
+            self._probe_reads_by_id[df_id].add(col)
+            try:
+                self._probe_frames[df_id] = weakref.ref(df)
+            except TypeError:
+                self._probe_frames[df_id] = lambda df=df: df
+        self._reads_by_id[df_id].add(col)
+
+    def resolve_membership_probes_to_paths(self) -> Dict[str, Set[str]]:
+        """Probe-only column reads whose column still exists, keyed by path.
+
+        If col is still a column of the frame when the cell ends, a rerun's
+        df.col = v finds it too and takes the same branch (assign the column):
+        the probe observed the same on both runs, so NoReadAndWrite does not
+        count it (FORMAL_DEVELOPMENT.md §3.2). Call after resolve_to_paths().
+        """
+        result: Dict[str, Set[str]] = {}
+        for df_id, cols in self._probe_reads_by_id.items():
+            if not cols or df_id not in self._id_to_path:
+                continue
+            ref = self._probe_frames.get(df_id)
+            df = ref() if ref is not None else None
+            if df is None:
+                continue
+            from flowbook.kernel_support.structural_tracking import suspend_structural_tracking
+            with suspend_structural_tracking():
+                still = {c for c in cols if c in df._info_axis}
+            if still:
+                path = self._id_to_path[df_id]
+                result[path] = result.get(path, set()) | still
+        return result
 
     def record_update_read(self, df, columns: Iterable[str]) -> None:
         """The read part of updating some rows of ``columns``. A column the
@@ -651,6 +749,32 @@ class ColumnAccessTracker:
     def resolve_absent_columns_to_paths(self) -> Dict[str, Set[str]]:
         return {self._id_to_path[k]: set(v) for k, v in self._absent_columns_by_id.items() if k in self._id_to_path}
 
+    def _written_so_far(self, k: int) -> WrittenNote:
+        cols = self._writes_by_id.get(k)
+        deleted = self._column_deletions_by_id.get(k)
+        written = frozenset(cols or ()) | frozenset(deleted or ()) if (cols or deleted) else frozenset()
+        return written, (k in self._cols_writes_by_id or bool(self._dtype_changes_by_id.get(k)))
+
+    def written_so_far(self, df) -> WrittenNote:
+        """What this cell has written of ``df`` so far (see WrittenNote)."""
+        k = self._keys.lookup(df)
+        return NOTHING_WRITTEN if k is None else self._written_so_far(k)
+
+    def _note_cols_read(self, df_id: int, note: WrittenNote) -> None:
+        """A Cols(d) read of frame df_id, made when the cell had written note."""
+        self._cols_reads_by_id.add(df_id)
+        self._cols_read_after[df_id] = meet_written(self._cols_read_after.get(df_id), note)
+
+    def resolve_cols_read_after_to_paths(self) -> Dict[str, WrittenNote]:
+        """For each path with a Cols(d) read: what the cell had written of the
+        frame at every such read. Call after resolve_to_paths()."""
+        out: Dict[str, WrittenNote] = {}
+        for k in self._cols_reads_by_id:
+            path = self._id_to_path.get(k)
+            if path is not None:
+                out[path] = meet_written(out.get(path), self._cols_read_after.get(k, NOTHING_WRITTEN))
+        return out
+
     def wrote_columns(self, df) -> bool:
         """Has this cell already written a column, or the column set, of ``df``?"""
         k = self._keys.lookup(df)
@@ -666,9 +790,6 @@ class ColumnAccessTracker:
         if not self.is_tracked(df_id) or df_id in self._suppressed_ids:
             return
         self.record_read(df_id, [str(c) for c in df.columns])
-        # After this cell wrote columns of the frame (or of the frame it was
-        # derived from), its column set is the cell's own result, not an
-        # input (3.13); _mark_cols_read stops at such frames.
         self._mark_cols_read(df_id, set())
 
     def record_columns_chosen(self, result) -> None:
@@ -686,9 +807,14 @@ class ColumnAccessTracker:
         if df_id in seen:
             return
         seen.add(df_id)
+        # Always a Cols(d) read (for staleness and ordering). If the cell had
+        # already written columns of d, the note lets NoReadAndWrite skip the
+        # pairs with those writes (3.13: ``df['c'] = ...; df.head()``).
+        self._note_cols_read(df_id, self._written_so_far(df_id))
         if self._writes_by_id.get(df_id) or df_id in self._cols_writes_by_id:
-            return  # its column set is this cell's own result (3.13)
-        self._cols_reads_by_id.add(df_id)
+            # its column set is (partly) this cell's own result: the sources it
+            # was derived from are not followed
+            return
         if df_id in self._columns_chosen:
             return
         for src_id, _cols in self._derived.get(df_id, ()):
@@ -824,6 +950,8 @@ class ColumnAccessTracker:
         """Reset tracking for new cell execution."""
         self._reads_by_id.clear()
         self._writes_by_id.clear()
+        self._probe_reads_by_id.clear()
+        self._probe_frames.clear()
         self._id_to_path.clear()
         self._keys.reset()
         self._groupby_to_df.clear()
@@ -832,6 +960,7 @@ class ColumnAccessTracker:
         self._dtype_changes_by_id.clear()
         self._column_deletions_by_id.clear()
         self._cols_reads_by_id.clear()
+        self._cols_read_after.clear()
         self._cols_writes_by_id.clear()
         self._derived.clear()
         self._columns_chosen.clear()
@@ -904,6 +1033,12 @@ class ColumnAccessTracker:
         def tracked_df_insert(df: pd.DataFrame, loc, column, value, allow_duplicates=False):
             tracker = ColumnAccessTracker._get_active_tracker()
             if tracker is not None:
+                # insert() depends on whether the column already exists (it raises,
+                # or with allow_duplicates adds a second copy), so it reads the
+                # column before writing it: an absent read if it is new.
+                from flowbook.kernel_support.structural_tracking import suspend_structural_tracking
+                with suspend_structural_tracking():
+                    tracker.record_update_read(df, _column_label_strings(column))
                 for col_name in _column_label_strings(column):
                     tracker.record_write(tracker.key(df), [col_name])
             return original_df_insert(df, loc, column, value, allow_duplicates=allow_duplicates)
@@ -1431,8 +1566,12 @@ class ColumnAccessTracker:
             setattr(pd.DataFrame, method_name, _make_expr_tracked(original, method_name))
 
         # ========== DataFrame.__setattr__ (T3) ==========
-        # `df.a = v` on an existing column looks the attribute up first
-        # (a column read) and then assigns df['a'] (the write): a pure write.
+        # `df.a = v` on an existing column a: pandas looks df.a up (getattr ->
+        # df['a']) only to choose the branch, then does df['a'] = v. Done here
+        # directly, so the lookup is recorded as a membership probe, not a read
+        # of a's values: NoReadAndWrite ignores it if a is still a column when
+        # the cell ends (a rerun takes the same branch). Any other attribute
+        # assignment records no column reads.
         self._original_methods['DataFrame.__setattr__'] = pd.DataFrame.__setattr__
         original_setattr = pd.DataFrame.__setattr__
 
@@ -1441,6 +1580,11 @@ class ColumnAccessTracker:
             if tracker is None or name.startswith('_'):
                 return original_setattr(df_self, name, value)
             from flowbook.kernel_support.structural_tracking import suspend_structural_tracking
+            if _setattr_assigns_column(df_self, name):
+                tracker.record_membership_probe(df_self, name)
+                with suspend_structural_tracking():
+                    df_self[name] = value
+                return None
             with _reads_suppressed(tracker, df_self), suspend_structural_tracking():
                 return original_setattr(df_self, name, value)
 

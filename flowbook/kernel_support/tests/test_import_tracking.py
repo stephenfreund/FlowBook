@@ -1,4 +1,5 @@
-"""Module bindings created by import are tracked locations; re-importing the same module is not a write."""
+"""Module bindings created by import are tracked locations; re-importing the same module, class or function
+is not a write."""
 import json as _json_mod
 import types
 
@@ -30,6 +31,38 @@ def test_reimport_of_the_same_module_is_an_idempotent_write():
     assert "json" in t.writes
     assert t.rebound_same == {"json"}
     assert "json" not in t.reads_before_writes  # bound before use inside the cell
+
+
+@pytest.mark.parametrize("stmt", ["from collections import OrderedDict", "from os.path import join as OrderedDict",
+                                  "from math import sqrt as OrderedDict"])
+def test_reimport_of_the_same_class_or_function_is_an_idempotent_write(stmt):
+    ns = {}
+    _run(ns, stmt)
+    _, t = _run(ns, stmt)
+    assert "OrderedDict" in t.writes
+    assert t.rebound_same == {"OrderedDict"}
+
+
+def test_rebinding_a_name_to_a_different_class_is_a_write():
+    ns = {}
+    _run(ns, "from collections import OrderedDict")
+    _, t = _run(ns, "from collections import Counter as OrderedDict")
+    assert "OrderedDict" in t.writes and "OrderedDict" not in t.rebound_same
+
+
+def test_rebinding_a_mutable_value_to_itself_is_still_a_write():
+    ns = {}
+    _run(ns, "x = [1, 2]")
+    _, t = _run(ns, "x = x")
+    assert "x" in t.writes and "x" not in t.rebound_same
+
+
+def test_redefining_a_function_is_a_write():
+    """`def f` run again makes a new function object: an ordinary write."""
+    ns = {}
+    _run(ns, "def f():\n    return 1")
+    _, t = _run(ns, "def f():\n    return 1")
+    assert "f" in t.writes and "f" not in t.rebound_same
 
 
 def test_first_import_is_not_idempotent():

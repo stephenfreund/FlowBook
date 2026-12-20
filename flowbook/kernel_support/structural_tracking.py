@@ -464,22 +464,16 @@ _structural_thread_local = threading.local()
 def _record_frame_structural_read(tracker: 'StructuralAccessTracker', df, name: str) -> None:
     """Record a structural read of a DataFrame.
 
-    After the cell has written a column (or the column set) of ``df``, its
-    column set is the cell's own result: rerunning the cell alone writes the
-    same columns again, so the Cols(d) part of the read is not an input and
-    must not count as read-before-write (3.13: ``df['c'] = ...; df.head()``).
-    The row part is still an input, so a Cols-and-Rows attribute keeps a
-    Rows read ('len').
+    The read is always recorded, so it counts for staleness and ordering. With
+    it goes what the cell had already written of ``df`` (per the active
+    ColumnAccessTracker): a Cols(d) read made after the cell wrote column c
+    observed that write, so NoReadAndWrite does not pair it with Col(d, c)
+    (3.13: ``df['c'] = ...; df.head()``; FORMAL_DEVELOPMENT.md §3.2).
     """
-    from flowbook.kernel.locations import COLS_READ_ATTRS, ROWS_READ_ATTRS
     from flowbook.kernel_support.column_tracking import ColumnAccessTracker
     col_tracker = ColumnAccessTracker._get_active_tracker()
-    if col_tracker is not None and col_tracker.wrote_columns(df):
-        if name in COLS_READ_ATTRS:
-            return
-        if name not in ROWS_READ_ATTRS:
-            name = 'len'
-    tracker.record_structural_read(tracker.key(df), name)
+    written = col_tracker.written_so_far(df) if col_tracker is not None else None
+    tracker.record_structural_read(tracker.key(df), name, written)
 
 
 class StructuralAccessTracker:
@@ -540,6 +534,9 @@ class StructuralAccessTracker:
         # within a cell (see object_keys.py).
         self._keys = ObjectKeys()
         self._reads_by_id: Dict[int, Set[str]] = defaultdict(set)
+        # Per object with a Cols(d) read: what the cell had already written of
+        # it at every such read (column_tracking.meet_written)
+        self._cols_read_after: Dict[int, Any] = {}
         self._id_to_path: Dict[int, str] = {}
         self._original_methods: Dict[str, Any] = {}
         self._installed = False
@@ -666,13 +663,15 @@ class StructuralAccessTracker:
         """The tracking key of obj for this cell (use instead of id(obj))."""
         return self._keys.key(obj)
 
-    def record_structural_read(self, obj_id: int, attr: str) -> None:
+    def record_structural_read(self, obj_id: int, attr: str, written=None) -> None:
         """
         Record that a structural attribute/method was accessed.
 
         Args:
-            obj_id: The id() of the object
+            obj_id: The tracking key of the object
             attr: Name of the attribute or method accessed
+            written: For a DataFrame, what the cell had written of it so far
+                (column_tracking.WrittenNote); None means nothing
         """
         if StructuralAccessTracker._suspended:
             return
@@ -681,6 +680,11 @@ class StructuralAccessTracker:
         if getattr(_in_structure_using_method, 'active', False):
             return  # Inside structure-using method, don't record
         self._reads_by_id[obj_id].add(attr)
+        from flowbook.kernel.locations import ROWS_READ_ATTRS
+        if attr not in ROWS_READ_ATTRS:  # a Cols(d) read (tracking_to_readlocset)
+            from flowbook.kernel_support.column_tracking import NOTHING_WRITTEN, meet_written
+            self._cols_read_after[obj_id] = meet_written(
+                self._cols_read_after.get(obj_id), written or NOTHING_WRITTEN)
 
     def resolve_to_paths(self) -> Dict[str, Set[str]]:
         """
@@ -717,9 +721,23 @@ class StructuralAccessTracker:
                 result[path] = attrs.copy()
         return result
 
+    def resolve_cols_read_after_to_paths(self) -> Dict[str, Any]:
+        """For each path with a Cols(d) read: what the cell had written of the
+        object at every such read. Call after resolve_to_paths()."""
+        from flowbook.kernel_support.column_tracking import meet_written
+        if self._mode == StructuralTrackingMode.OFF:
+            return {}
+        out: Dict[str, Any] = {}
+        for obj_id, note in self._cols_read_after.items():
+            path = self._id_to_path.get(obj_id)
+            if path is not None:
+                out[path] = meet_written(out.get(path), note)
+        return out
+
     def reset(self) -> None:
         """Reset tracking for new cell execution."""
         self._reads_by_id.clear()
+        self._cols_read_after.clear()
         self._id_to_path.clear()
         self._keys.reset()
 

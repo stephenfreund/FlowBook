@@ -226,10 +226,11 @@ class TestLocSetitemNoSpuriousReads:
 # ---------------------------------------------------------------------------
 
 class TestInsertNoSpuriousReads:
-    """DataFrame.insert() is a pure write — no reads."""
+    """DataFrame.insert() reads only the column it inserts."""
 
-    def test_insert_no_read(self):
-        """df.insert(0, 'new', [1, 2]) — no reads."""
+    def test_insert_reads_only_inserted_column(self):
+        """df.insert(0, 'new', [1, 2]) reads 'new' (insert raises if it exists,
+        so a rerun differs), as an absent read, and no other column."""
         df = pd.DataFrame({"a": [1, 2]})
         tracker = _setup_tracker(df)
         try:
@@ -238,7 +239,8 @@ class TestInsertNoSpuriousReads:
             reads = tracker.resolve_to_paths()
             writes = tracker.resolve_writes_to_paths()
 
-            assert reads.get("df", set()) == set()
+            assert reads.get("df", set()) == {"new"}
+            assert tracker.resolve_absent_columns_to_paths().get("df") == {"new"}
             assert "new" in writes.get("df", set())
         finally:
             _teardown(tracker)

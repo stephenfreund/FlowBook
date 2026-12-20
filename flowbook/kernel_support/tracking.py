@@ -42,7 +42,7 @@ Usage:
 """
 
 from contextlib import contextmanager
-from typing import Dict, Generator, Optional, Set
+from typing import Any, Dict, Generator, Optional, Set
 
 import builtins
 import os
@@ -129,6 +129,11 @@ _NOT_DIRTY = object()  # sentinel: the raw storage adds nothing to _real_ns for 
 # (__module__ from __name__, and __builtins__), and functions defined in a cell
 # keep this TrackingDict as their globals after the cell ends.
 _RAW_PERSISTENT = ("__name__", "__builtins__")
+
+
+# Values whose identity is their whole binding: rebinding a name to the identical
+# one (a re-executed `from m import name`) is not a write (see is_noop_rebinding).
+_IMPORT_IDENTITY_TYPES = (type, types.FunctionType, types.BuiltinFunctionType)
 
 
 def imports_tracked() -> bool:
@@ -792,6 +797,17 @@ class TrackingDict(dict):
             v for v in self._column_tracker.resolve_cols_writes_to_paths()
             if v not in self._writes
         }
+        # What the cell had written of each frame at its Cols(d) reads, from
+        # both trackers (structural attributes; whole-frame readers)
+        from flowbook.kernel_support.column_tracking import meet_written
+        cols_read_after: Dict[str, Any] = {}
+        for notes in (self._structural_tracker.resolve_cols_read_after_to_paths(),
+                      self._column_tracker.resolve_cols_read_after_to_paths()):
+            for path, note in notes.items():
+                cols_read_after[path] = meet_written(cols_read_after.get(path), note)
+        post_col_writes = {p: set(n[0]) for p, n in cols_read_after.items()
+                           if p in struct_reads and n[0]}
+        post_cols_write = {p for p, n in cols_read_after.items() if p in struct_reads and n[1]}
 
         # Structural mutations: exclude variables that were wholly written
         # (their mutations are subsumed by the Var(x) write)
@@ -829,15 +845,21 @@ class TrackingDict(dict):
 
         def is_noop_rebinding(name: str) -> bool:
             # `import pandas as pd` re-executed rebinds pd to the very same
-            # module object. Reported in rebound_same; the enforcer classifies
-            # it against the notebook's recorded writers (see check()).
+            # module object, and `from sklearn.preprocessing import LabelEncoder`
+            # re-executed rebinds the name to the very same class. Reported in
+            # rebound_same; the enforcer classifies it against the notebook's
+            # recorded writers (see check()). Classes and functions count as
+            # well as modules: their binding is all an import changes (state
+            # inside a class is checkpointed or a stated limit either way), so
+            # an earlier reader cannot observe the rebinding. Other values are
+            # left alone: `x = x` on a mutable object stays a write.
             value = self._real_ns.get(name, _UNBOUND)
             prev = self._prev_bindings.get(name, _UNBOUND)
-            return (
-                track_imports
-                and isinstance(value, types.ModuleType)
-                and prev is value
-            )
+            if prev is not value:
+                return False
+            if isinstance(value, types.ModuleType):
+                return track_imports
+            return isinstance(value, _IMPORT_IDENTITY_TYPES)
 
         kept_writes = set(k for k in self._writes if keep(k))
         return TrackingData(
@@ -854,6 +876,13 @@ class TrackingDict(dict):
             absent_column_reads=self._column_tracker.resolve_absent_columns_to_paths(),
             column_writes={k: set(v) for k, v in self.column_writes.items()},
             structural_reads=struct_reads,
+            structural_reads_post_col_writes=post_col_writes,
+            column_membership_reads={
+                k: v & column_rbw[k]
+                for k, v in self._column_tracker.resolve_membership_probes_to_paths().items()
+                if k in column_rbw and v & column_rbw[k]
+            },
+            structural_reads_post_cols_write=post_cols_write,
             row_mutations=row_muts,
             index_mutations=index_muts,
             dtype_changes=dtype_chg,

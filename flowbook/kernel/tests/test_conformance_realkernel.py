@@ -394,3 +394,38 @@ def test_rollback_leaves_outside_reference_mutated(notebook, tmp_path, monkeypat
     assert rejected(s, "C")
     assert s.run("B") == "[1, 2]"                      # the namespace binding is restored
     assert s.run("D") == "[1, 2]"                      # fails: the original object keeps the append
+
+
+# ---------------------------------------------------------------------------
+# Re-imports: rebinding a name to the identical module, class or function
+# ---------------------------------------------------------------------------
+
+REIMPORTS = {
+    "class read in a function": ("from collections import OrderedDict",
+                                 "def f():\n    return list(OrderedDict(a=1))\nprint(f())",
+                                 "from collections import OrderedDict"),
+    "class read at top level": ("from collections import OrderedDict", "print(list(OrderedDict(a=1)))",
+                                "from collections import OrderedDict"),
+    "function read in a function": ("from math import sqrt", "def g(v):\n    return sqrt(v)\nprint(g(4))",
+                                    "from math import sqrt"),
+    "module read in a function": ("import math", "def h(v):\n    return math.sqrt(v)\nprint(h(4))", "import math"),
+    "sklearn class read in a function": ("from sklearn.preprocessing import LabelEncoder",
+                                         "def enc(v):\n    return list(LabelEncoder().fit_transform(v))\nprint(enc(['a', 'b']))",
+                                         "from sklearn.preprocessing import LabelEncoder"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(REIMPORTS))
+def test_reimport_after_a_reader_is_not_a_write(notebook, name):
+    a, b, c = REIMPORTS[name]
+    s = notebook({"A": a, "B": b, "C": c + "\nprint('c')"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert not rejected(s, "C"), s.violations
+    assert_output_consistent(notebook, s)
+
+
+def test_import_rebinding_a_read_name_to_another_class_is_rejected(notebook):
+    s = notebook({"A": "from collections import OrderedDict", "B": "print(OrderedDict.__name__)",
+                  "C": "from collections import Counter as OrderedDict"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert s.violations["C"] == ["no_write_after_read"]

@@ -51,8 +51,8 @@ class TrackingData(BaseModel):
     rebound_same: Set[str] = Field(
         default_factory=set,
         description=(
-            "Subset of writes that rebound a name to the identical module object "
-            "it already held (a re-executed import). Recorded by TrackingDict; the "
+            "Subset of writes that rebound a name to the identical module, class "
+            "or function it already held (a re-executed import). Recorded by TrackingDict; the "
             "enforcer decides whether such a write is dropped (an earlier cell is "
             "the importer), kept as idempotent (this cell re-ran), or real."
         ),
@@ -110,6 +110,34 @@ class TrackingData(BaseModel):
             "these are recorded here. The diff then requires structural "
             "equality for these variables, not just column value equality. "
             "e.g., {'df': {'columns', 'shape'}, 'data[\"train\"]': {'describe'}}"
+        ),
+    )
+    column_membership_reads: Dict[str, Set[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Subset of column_reads_before_writes whose only read was the "
+            "membership test of a pandas attribute assignment to an existing "
+            "column (`df.c = v`), where c is still a column after the cell. "
+            "NoReadAndWrite does not count these reads; they stay in Rᵢ for "
+            "every other predicate. FORMAL_DEVELOPMENT.md §3.2."
+        ),
+    )
+    structural_reads_post_col_writes: Dict[str, Set[str]] = Field(
+        default_factory=dict,
+        description=(
+            "For each DataFrame path with a Cols(d) read, the columns the cell "
+            "had already written at every such read (`df['c'] = 1; df.head()` "
+            "gives {'df': {'c'}}). Those reads observed the cell's own writes, so "
+            "NoReadAndWrite ignores Col(d, c) ▷ Cols(d) for them; the reads stay "
+            "in Rᵢ for every other predicate. FORMAL_DEVELOPMENT.md §3.2."
+        ),
+    )
+    structural_reads_post_cols_write: Set[str] = Field(
+        default_factory=set,
+        description=(
+            "DataFrame paths whose column set or a column dtype the cell had "
+            "already changed at every Cols(d) read of them. NoReadAndWrite "
+            "ignores Cols(d) ▷ Cols(d) for them. FORMAL_DEVELOPMENT.md §3.2."
         ),
     )
     row_mutations: Set[str] = Field(
