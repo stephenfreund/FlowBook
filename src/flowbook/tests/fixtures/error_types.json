@@ -1,0 +1,11 @@
+{
+  "_comment": "Predicate violation vocabulary (ErrorType in flowbook/kernel/models.py, PredicateType in src/flowbook/types.ts). Consumed by types.spec.ts and flowbook/kernel/tests/test_frontend_parity.py: both sides must list exactly these values.",
+  "error_types": [
+    "no_read_and_write",
+    "no_read_before_write",
+    "no_write_after_read",
+    "stale_read",
+    "unrecoverable_mutation",
+    "write_before_read"
+  ]
+}

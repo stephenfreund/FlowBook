@@ -109,3 +109,14 @@ class TestReasonVocabularyParity:
             f"ReasonType values missing from reason_types.json (add them "
             f"there AND to src/flowbook/reasonformat.ts): {sorted(missing)}"
         )
+
+
+class TestErrorTypeParity:
+    """ErrorType values must match the shared fixture, which the jest side
+    checks against PredicateType (P1: the TS type lacked two values)."""
+
+    def test_error_types_match_fixture(self):
+        from flowbook.kernel.models import ErrorType
+        with open(_FIXTURES / "error_types.json", encoding="utf-8") as f:
+            fixture_types = set(json.load(f)["error_types"])
+        assert {e.value for e in ErrorType} == fixture_types

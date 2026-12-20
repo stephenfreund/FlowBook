@@ -6,7 +6,8 @@ expand ``{x}``/``$x``. At cell level those locals are the TrackingDict, so the
 copy read every variable: each was recorded as a read of the cell, and any
 read-blocked uncopyable variable (an open file ``f``, a figure ``fig``) raised
 UncopyableReadError, failing a cell as plain as ``!head submission.csv``.
-FlowbookKernel._patch_var_expand suspends tracking around the expansion.
+FlowbookKernel._patch_var_expand suspends tracking around the expansion and
+then records reads of only the names the expansion used (T7).
 """
 
 import os
@@ -74,12 +75,14 @@ class TestVarExpandUntracked:
         run_cell(td, "__out = __shell.var_expand('head {prefix}.csv $x')")
         assert td._real_ns["__out"] == "head abc.csv 1"
 
-    def test_expansion_records_no_reads(self, shell_ns):
-        """The namespace copy is infrastructure, not a read of every variable."""
+    def test_expansion_records_only_expanded_names(self, shell_ns):
+        """The namespace copy is infrastructure, not a read of every variable;
+        the names the expansion uses are reads (T7)."""
         shell, td, patch = shell_ns
         patch()
         run_cell(td, "__shell.var_expand('head {prefix}.csv')")
-        assert not {"prefix", "x", "f"} & td.reads_before_writes
+        assert "prefix" in td.reads_before_writes
+        assert not {"x", "f"} & td.reads_before_writes
 
     def test_expansion_uses_callers_locals(self, shell_ns):
         """The wrapper frame is skipped: a `!cmd` inside a function sees its locals."""
@@ -95,7 +98,8 @@ class TestVarExpandUntracked:
         monkeypatch.delenv("FLOWBOOK_TEST_VAR", raising=False)  # restores the environment after %env
         run_cell(td, "__shell.run_line_magic('env', 'FLOWBOOK_TEST_VAR={prefix}')")
         assert os.environ["FLOWBOOK_TEST_VAR"] == "abc"
-        assert not {"prefix", "x", "f"} & td.reads_before_writes
+        assert "prefix" in td.reads_before_writes
+        assert not {"x", "f"} & td.reads_before_writes
 
     def test_blocked_variable_still_blocked_for_user_code(self, shell_ns):
         shell, td, patch = shell_ns

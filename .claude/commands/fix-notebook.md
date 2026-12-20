@@ -11,8 +11,8 @@ You are fixing reproducibility violations in a Jupyter notebook using FlowBook's
 ## What Reproducibility Analysis Guarantees
 
 See `flowbook/docs/REPRODUCIBILITY_PRIMER.md` for the canonical definitions of
-rerun consistency, the four validity predicates (NoReadAndWrite, WriteBeforeRead,
-NoReadBeforeWrite, NoWriteAfterRead), UNRECOVERABLE_MUTATION, and staleness.
+rerun consistency, the four validity predicates (NoReadAndWrite, WriteAboveRead,
+NoReadAboveWrite, NoWriteBelowRead), UNRECOVERABLE_MUTATION, and staleness.
 The goal of fixing is to eliminate all violations so every cell is CLEAN.
 
 ## Workflow

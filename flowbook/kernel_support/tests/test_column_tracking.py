@@ -276,7 +276,7 @@ class TestColumnAccessTracker:
             tracker.uninstall()
 
     def test_drop_duplicates_no_subset(self):
-        """Test that drop_duplicates without subset doesn't track columns."""
+        """drop_duplicates without subset compares every column: it reads them all (T1)."""
         df = pd.DataFrame({"a": [1, 1, 2], "b": [1, 2, 3]})
         tracker = ColumnAccessTracker()
         tracker.register_df(df, "df")
@@ -284,8 +284,7 @@ class TestColumnAccessTracker:
         try:
             _ = df.drop_duplicates()
             result = tracker.resolve_to_paths()
-            # Without subset, no specific columns are tracked
-            assert result.get("df", set()) == set()
+            assert result.get("df", set()) == {"a", "b"}
         finally:
             tracker.uninstall()
 

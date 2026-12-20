@@ -77,6 +77,23 @@ class TrackingData(BaseModel):
             "module identity is exact value equality."
         ),
     )
+    absent_reads: Set[str] = Field(
+        default_factory=set,
+        description=(
+            "Names in reads_before_writes that were looked up while unbound and are "
+            "still unbound after the cell (failed lookup, membership test). They "
+            "are reads for staleness and ordering, but not reads of a defined "
+            "variable for WriteAboveRead."
+        ),
+    )
+    absent_column_reads: Dict[str, Set[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Columns in column_reads_before_writes that did not exist when read "
+            "(d.loc[rows, 'new'] = v creates them), keyed by variable path. Reads "
+            "for NoReadAndWrite, staleness and ordering, not for WriteAboveRead."
+        ),
+    )
     column_reads_before_writes: Dict[str, Set[str]] = Field(
         default_factory=dict,
         description="DataFrame columns read before written, keyed by variable path",
@@ -110,6 +127,10 @@ class TrackingData(BaseModel):
     column_deletions: Dict[str, Set[str]] = Field(
         default_factory=dict,
         description="Variable path → columns that were deleted",
+    )
+    column_set_writes: Set[str] = Field(
+        default_factory=set,
+        description="Variable paths of DataFrames whose column set changed in place (Cols(d) write)",
     )
     file_reads_before_writes: Set[str] = Field(
         default_factory=set,

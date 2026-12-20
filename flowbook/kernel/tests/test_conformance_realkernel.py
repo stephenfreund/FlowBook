@@ -21,7 +21,9 @@ imported modules' globals) is a stated limitation and also a strict xfail.
 
 import os
 import queue
+import shutil
 import sys
+import tempfile
 import textwrap
 
 import pytest
@@ -54,19 +56,50 @@ class Session:
         self.violations = {}                  # cell_id -> violations of last run
         self.stale = None                     # last reported stale cells
         self.write_locs = {}
-        km = KernelManager(kernel_name="flowbook_kernel")
-        km.kernel_spec.argv[0] = sys.executable
-        km.client_class = "flowbook.kernel.flowbook_client.FlowbookKernelClient"
-        km.start_kernel(env={**os.environ, "PYDEVD_DISABLE_FILE_VALIDATION": "1"})
-        kc = km.client()
-        kc.start_channels()
-        kc.wait_for_ready(timeout=TIMEOUT)
+        # IPC transport: jupyter_client's TCP mode picks free ports and the
+        # kernel binds them later, so under pytest-xdist another worker can
+        # take one in between (seen as a hang in a zmq send). IPC sockets are
+        # files in a private directory; retry a failed start anyway.
+        for attempt in range(3):
+            ipc_dir = tempfile.mkdtemp(prefix="fbk-")
+            km = KernelManager(kernel_name="flowbook_kernel", transport="ipc",
+                               ip=os.path.join(ipc_dir, "k"))
+            km.kernel_spec.argv[0] = sys.executable
+            km.client_class = "flowbook.kernel.flowbook_client.FlowbookKernelClient"
+            km.start_kernel(env={**os.environ, "PYDEVD_DISABLE_FILE_VALIDATION": "1"})
+            kc = km.client()
+            kc.start_channels()
+            try:
+                kc.wait_for_ready(timeout=TIMEOUT)
+                break
+            except RuntimeError:
+                kc.stop_channels()
+                km.shutdown_kernel(now=True)
+                if attempt == 2:
+                    raise
         assert isinstance(kc, FlowbookKernelClient)
-        self.km, self.kc = km, kc
+        self.km, self.kc, self._ipc_dir = km, kc, ipc_dir
 
-    def close(self):
+    def close(self, graceful=False):
+        """Stop the kernel. ``graceful=True`` sends a shutdown_request, so the
+        kernel's ``do_shutdown`` runs (timings flush, VFS teardown)."""
         self.kc.stop_channels()
-        self.km.shutdown_kernel(now=True)
+        self.km.shutdown_kernel(now=not graceful)
+        shutil.rmtree(self._ipc_dir, ignore_errors=True)
+
+    def set_order(self, order):
+        """Reorder/delete cells: cells not in ``order`` are dropped (as a
+        frontend delete), and ``self.cells`` is rebuilt in document order."""
+        order = list(order)
+        for cid in list(self.cells):
+            if cid not in order:
+                del self.cells[cid]
+                self.outputs.pop(cid, None)
+                self.violations.pop(cid, None)
+        self.cells = {cid: self.cells[cid] for cid in order}
+        self.order = order
+        self.kc.set_cell_order(self.order)
+        self._drain()
 
     def run(self, cid, source=None):
         """Execute cell ``cid`` (optionally after editing it to ``source``)."""
@@ -111,7 +144,7 @@ class Session:
             pass
 
     def all_clean(self):
-        return self.stale == [] and set(self.outputs) == set(self.order)
+        return self.stale == [] and set(self.order) <= set(self.outputs)
 
 
 @pytest.fixture
@@ -128,18 +161,21 @@ def notebook():
         s.close()
 
 
-def fresh_outputs(make, cells):
-    s = make(cells)
+def fresh_outputs(make, cells, order=None):
+    """Outputs of a fresh top-to-bottom run, in ``order`` (default: dict order)."""
+    order = list(cells) if order is None else list(order)
+    s = make({cid: cells[cid] for cid in order})
     for cid in s.order:
         s.run(cid)
     return s.outputs
 
 
 def assert_output_consistent(make, s):
-    """The guarantee: all clean => outputs equal a fresh top-to-bottom run."""
+    """The guarantee: all clean => outputs equal a fresh top-to-bottom run
+    of the notebook in its current document order (``s.order``)."""
     assert s.all_clean(), f"not all clean: stale={s.stale}"
-    fresh = fresh_outputs(make, s.cells)
-    assert s.outputs == fresh
+    fresh = fresh_outputs(make, s.cells, s.order)
+    assert {k: s.outputs[k] for k in s.order} == fresh
 
 
 def rejected(s, cid):
@@ -341,3 +377,20 @@ def test_function_state_mutation(notebook, tmp_path, monkeypatch, name):
     assert rejected(s, "B") or not s.all_clean()
     if s.all_clean():
         assert_output_consistent(notebook, s)
+
+
+@pytest.mark.xfail(strict=True, reason="limitation: rollback restores the namespace by rebinding "
+                                       "names to checkpoint copies; an object the rejected cell "
+                                       "mutated in place keeps the mutation, and references held "
+                                       "outside the namespace still see it")
+def test_rollback_leaves_outside_reference_mutated(notebook, tmp_path, monkeypatch):
+    (tmp_path / "probe_mod.py").write_text("REF = None\n")
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}{os.pathsep}{os.environ.get('PYTHONPATH', '')}")
+    s = notebook({"A": "import probe_mod\nx = [1, 2]\nprobe_mod.REF = x",
+                  "B": "print(x)",
+                  "C": "x.append(3)",                  # NoWriteBelowRead: rejected, rolled back
+                  "D": "print(probe_mod.REF)"})
+    s.run("A"); s.run("B"); s.run("C")
+    assert rejected(s, "C")
+    assert s.run("B") == "[1, 2]"                      # the namespace binding is restored
+    assert s.run("D") == "[1, 2]"                      # fails: the original object keeps the append

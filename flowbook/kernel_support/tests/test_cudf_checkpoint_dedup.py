@@ -25,6 +25,17 @@ import sys
 cudf = pytest.importorskip("cudf")
 
 
+
+@pytest.fixture
+def cpu_checkpoints():
+    """Checkpoints as pandas objects in CPU memory (the default keeps cuDF objects on the GPU)."""
+    from flowbook.kernel_support import cudf_compat
+    previous = cudf_compat._CUDF_GPU_CHECKPOINT
+    cudf_compat.set_gpu_checkpoint_mode(False)
+    yield
+    cudf_compat.set_gpu_checkpoint_mode(previous)
+
+
 class TestCudfCheckpointDeduplication:
     """Tests for cudf checkpoint memory deduplication."""
 
@@ -115,7 +126,7 @@ class TestCudfCheckpointDeduplication:
         # Allow some overhead variance
         assert combined_size > 0.9 * expected_if_no_dedup
 
-    def test_cudf_checkpoint_deduplicates_overlapping_data(self):
+    def test_cudf_checkpoint_deduplicates_overlapping_data(self, cpu_checkpoints):
         """
         Test that checkpoint correctly deduplicates overlapping cudf data.
 
@@ -165,7 +176,7 @@ class TestCudfCheckpointDeduplication:
             f"{expected_without_dedup / 1e6:.2f} MB without dedup)"
         )
 
-    def test_cudf_iloc_slice_shares_checkpoint_memory(self):
+    def test_cudf_iloc_slice_shares_checkpoint_memory(self, cpu_checkpoints):
         """
         Test that train.iloc slice subsets share memory in checkpoints.
 

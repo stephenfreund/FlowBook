@@ -9,8 +9,12 @@ from jupyter_client.manager import KernelManager
 from jupyter_server.serverapp import ServerApp
 
 
-class FlowbookKernelClient(BlockingKernelClient):
-    """A kernel client for the FlowBook server extension."""
+class ServerKernelClient(BlockingKernelClient):
+    """A kernel client for the FlowBook server extension.
+
+    Named ``ServerKernelClient`` to avoid clashing with
+    ``flowbook.kernel.flowbook_client.FlowbookKernelClient`` (audit P1).
+    """
 
     def __init__(self, kernel_id: str):
         super().__init__()
@@ -52,6 +56,10 @@ class FlowbookKernelClient(BlockingKernelClient):
         return msg["header"]["msg_id"]
 
 
+# Backward-compatible alias (audit P1 renamed the class).
+FlowbookKernelClient = ServerKernelClient
+
+
 class KernelConnectionManager:
     """Manages kernel connections for the server extension.
 
@@ -68,7 +76,7 @@ class KernelConnectionManager:
 
     def __init__(self, jupyter_server_app: ServerApp):
         self.server_app = jupyter_server_app
-        self._kernel_clients: Dict[str, FlowbookKernelClient] = {}
+        self._kernel_clients: Dict[str, ServerKernelClient] = {}
         self._locks: Dict[str, threading.Lock] = {}
 
     def lock_for(self, kernel_id: str) -> threading.Lock:
@@ -81,7 +89,7 @@ class KernelConnectionManager:
             self._locks[kernel_id] = threading.Lock()
         return self._locks[kernel_id]
 
-    def get_kernel_client(self, kernel_id: str) -> FlowbookKernelClient:
+    def get_kernel_client(self, kernel_id: str) -> ServerKernelClient:
         """Get or create a kernel client for the given kernel ID."""
         if kernel_id in self._kernel_clients:
             client = self._kernel_clients[kernel_id]
@@ -100,8 +108,8 @@ class KernelConnectionManager:
             kernel_id
         )
 
-        # Create our custom FlowbookKernelClient and configure it with connection info
-        client = FlowbookKernelClient(kernel_id=kernel_id)
+        # Create our custom ServerKernelClient and configure it with connection info
+        client = ServerKernelClient(kernel_id=kernel_id)
         client.load_connection_info(kernel_manager.get_connection_info())
         client.start_channels()
         try:

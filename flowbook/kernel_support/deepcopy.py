@@ -270,13 +270,18 @@ from pandas.api.types import infer_dtype
 
 from flowbook.util.output import log, timer
 from flowbook.kernel_support.column_tracking import suspend_column_tracking
-from flowbook.kernel_support.opaque import OpaqueRegistry
+from flowbook.kernel_support.opaque import OpaqueRegistry, has_user_keras_classes, is_keras_model
 
 
 # Sentinel for memo lookups
 _nil = []
 
-_convert_object_dtypes = True
+# Object-column conversion (object -> Int64/float/string/...) is OFF: it ran on
+# the LIVE DataFrame/Series being checkpointed, changing user data (Decimal sums
+# became floats, big ints overflowed Int64) and making a plain read of an object
+# Series look like a dtype mutation (AUDIT-16/17). With it off, object columns
+# are copied as-is: shallow when every value is immutable, element-wise otherwise.
+_convert_object_dtypes = False
 
 
 # =============================================================================
@@ -969,7 +974,6 @@ _IMMUTABLE_INFERRED_KINDS = frozenset({
     "string",
     "bytes",
     "integer",
-    "mixed-integer",       # still all ints
     "floating",
     "mixed-integer-float",  # ints and floats - both immutable
     "decimal",
@@ -1012,7 +1016,9 @@ def _object_column_is_all_immutable(series: pd.Series, col_name: str = None) -> 
             return True  # All elements are known-immutable types
 
         # SLOW PATH: mixed or unknown - check element by element - O(n)
-        if kind == "mixed":
+        # "mixed-integer" is integers mixed with NON-integers (which may be
+        # lists or dicts), so it needs the element check too.
+        if kind in ("mixed", "mixed-integer"):
             log(f"Immutability slow path{col_label}: {kind}, checking {n_rows} elements")
             for val in series.dropna():
                 if not is_immutable(val):
@@ -1062,8 +1068,10 @@ def deepcopy(x, memo=None):
         # expensive Keras import (~3s) on every deepcopy call
         if _is_keras_model(x):
             _register_keras_handlers_if_needed()
-            # Retry dispatch after registration
+            # Functional models are their own class, so the exact type may be missing
             copier = _deepcopy_dispatch.get(cls)
+            if copier is None and OpaqueRegistry.get_handler(x) is not None:
+                copier = _deepcopy_keras_model
             if copier is not None:
                 y = copier(x, memo)
                 # Skip to the end
@@ -1189,7 +1197,27 @@ d[str] = _deepcopy_atomic
 d[types.CodeType] = _deepcopy_atomic
 d[type] = _deepcopy_atomic
 d[range] = _deepcopy_atomic
-d[types.BuiltinFunctionType] = _deepcopy_atomic
+
+
+def _deepcopy_builtin(x, memo):
+    """Copy a builtin function or builtin *bound* method (AUDIT-14).
+
+    ``L.append`` is a builtin method bound to ``L``: its copy must be bound to
+    the copy of ``L`` so that restoring a checkpoint restores the alias.
+    Unbound builtins (``len``) and methods bound to modules or types are
+    process-wide singletons and are shared.
+    """
+    owner = getattr(x, "__self__", None)
+    if owner is None or isinstance(owner, (types.ModuleType, type)):
+        return x
+    try:
+        bound = getattr(deepcopy(owner, memo), x.__name__)
+    except Exception:
+        return x
+    return bound
+
+
+d[types.BuiltinFunctionType] = _deepcopy_builtin
 # NOTE: FunctionType is NOT atomic - we override it below
 d[property] = _deepcopy_atomic
 
@@ -1655,23 +1683,20 @@ def _deepcopy_dataframe(df: pd.DataFrame, memo: dict[int, Any]) -> pd.DataFrame:
 
     # Suspend column tracking during deepcopy to avoid recording internal accesses
     with suspend_column_tracking():
-        # Convert object columns to specialized dtypes on the original DataFrame first
-        # (only when _convert_object_dtypes=True)
+        # Shallow copy: CoW handles non-object columns efficiently
+        df_copy = df.copy(deep=False)
+
+        # Optional object-column conversion: only ever on the COPY, never on
+        # the user's live frame (AUDIT-16). Off by default.
         if _convert_object_dtypes:
-            # Use iloc to read columns (handles MultiIndex) but column name to write
-            # (preserves dtype correctly)
-            for i in range(len(df.columns)):
-                col = df.columns[i]
-                col_series = df.iloc[:, i]
+            for i in range(len(df_copy.columns)):
+                col = df_copy.columns[i]
+                col_series = df_copy.iloc[:, i]
                 if col_series.dtype == object:
                     converted = _convert_object_column_dtype(col_series)
                     if converted.dtype != object:
-                        log(f"Converted column {col} from object to {converted.dtype}")
-                        # Use column name for assignment to preserve dtype
-                        df[col] = converted
-
-        # Shallow copy: CoW handles non-object columns efficiently
-        df_copy = df.copy(deep=False)
+                        log(f"Converted column {col} from object to {converted.dtype} (copy only)")
+                        df_copy[col] = converted
 
         # Deep copy the Index to ensure isolation between checkpoints
         # Without this, df.copy(deep=False) shares the Index's underlying array
@@ -2060,6 +2085,15 @@ def _deepcopy_keras_model(model, memo: dict[int, Any]):
         memo[obj_id] = model_copy
         return model_copy
 
+    if has_user_keras_classes(model):
+        from flowbook.kernel_support.keras_copy import copy_keras_structure
+        try:
+            return copy_keras_structure(model, memo)
+        except TypeError:
+            # A Sequential or Functional model can still be rebuilt from its configuration
+            if type(model).__name__ not in ("Sequential", "Functional"):
+                raise
+
     # Check if model can be checkpointed (must be built)
     can_cp, error = handler.is_checkpointable(model)
     if not can_cp:
@@ -2077,18 +2111,8 @@ _keras_handlers_registered = False
 
 
 def _is_keras_model(x) -> bool:
-    """Check if x is a Keras model without importing Keras.
-
-    Uses module name checking to avoid the expensive Keras import.
-    """
-    cls = type(x)
-    module = getattr(cls, '__module__', '') or ''
-    # Check for tensorflow.keras or standalone keras
-    return 'keras' in module and any(
-        base.__name__ in ('Model', 'Sequential')
-        for base in cls.__mro__
-        if hasattr(base, '__name__')
-    )
+    """Check if x is a Keras model (also of a user's subclass) without importing Keras."""
+    return is_keras_model(x)
 
 
 def _register_keras_handlers_if_needed():
@@ -2415,6 +2439,13 @@ def _deepcopy_shap_explanation(explanation, memo: dict[int, Any]):
         if attr in immutable_array_attrs and isinstance(val, np.ndarray):
             # SHARE reference to immutable numpy array (key optimization!)
             new_exp.__dict__[attr] = val
+        elif attr == '_s':
+            # SHAP keeps values, data and names in this Slicer. The copy needs its
+            # own, or reassigning exp.values or exp.feature_names changes both.
+            # The arrays themselves stay shared, like the ones above.
+            arrays = [getattr(o, 'o', o) for o in [*vars(val).values(), *vars(val).get('_objects', {}).values()]]
+            shared = {id(a): a for a in arrays if isinstance(a, np.ndarray)}
+            new_exp.__dict__[attr] = copy.deepcopy(val, shared)
         elif attr == 'feature_names' or attr == 'output_names':
             # These are typically lists of strings - can shallow copy
             if isinstance(val, list):
@@ -2712,6 +2743,29 @@ def _fast_array_equal(a: np.ndarray, b: np.ndarray) -> bool:
     return bool(np.array_equal(a, b, equal_nan=True))
 
 
+def _rebase_view(arr: np.ndarray, base: np.ndarray, base_copy: Any):
+    """``arr`` re-expressed as the same view of ``base_copy`` that it is of ``base``.
+
+    Returns None when that is not possible (non-contiguous base, different
+    layout of the copy, or an out-of-bounds offset); the caller then copies.
+    """
+    try:
+        if (not isinstance(base_copy, np.ndarray) or base_copy.shape != base.shape
+                or base_copy.dtype != base.dtype or not base.flags.c_contiguous
+                or not base_copy.flags.c_contiguous):
+            return None
+        offset = arr.__array_interface__["data"][0] - base.__array_interface__["data"][0]
+        if offset < 0 or offset >= max(base.nbytes, 1):
+            return None
+        view = np.ndarray(arr.shape, dtype=arr.dtype, buffer=base_copy,
+                          offset=offset, strides=arr.strides)
+        if not arr.flags.writeable:
+            view.flags.writeable = False
+        return view
+    except Exception:
+        return None
+
+
 def _deepcopy_ndarray(arr: np.ndarray, memo: dict) -> np.ndarray:
     """
     Deep copy an ndarray with cross-checkpoint caching for numeric arrays.
@@ -2742,6 +2796,17 @@ def _deepcopy_ndarray(arr: np.ndarray, memo: dict) -> np.ndarray:
         y = arr.__deepcopy__(memo)
         memo[obj_id] = y
         return y
+
+    # --- View of an array already copied in this pass: keep it a view ---
+    # ``v = b[:2]`` must still share memory with ``b`` after a restore (paper
+    # §4.3: checkpoints preserve aliasing; AUDIT-15). The base is normally
+    # copied first because it was bound first.
+    base = arr.base
+    if isinstance(base, np.ndarray) and id(base) in memo:
+        view = _rebase_view(arr, base, memo[id(base)])
+        if view is not None:
+            memo[obj_id] = view
+            return view
 
     # --- Cross-checkpoint cache lookup ---
     if obj_id in _ndarray_cache:

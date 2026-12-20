@@ -180,10 +180,11 @@ class TestExpandedInterception:
         -ndf
         assert reads == {"price", "qty"}
 
-    def test_query_records_all_columns(self, tracker, ndf):
+    def test_query_records_only_expression_columns(self, tracker, ndf):
+        # T3: query/eval read only the names the expression uses
         reads = _get_reads(tracker, ndf)
         ndf.query("price > 15")
-        assert "price" in reads and "qty" in reads
+        assert reads == {"price"}
 
     def test_asarray_records_all_columns(self, tracker, ndf):
         import numpy as np

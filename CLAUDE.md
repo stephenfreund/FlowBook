@@ -80,7 +80,7 @@ jlpm test:cov
 
 Test files (`test_*.py`) must be placed in a `tests/` subdirectory of the package they test. For example, tests for `flowbook/kernel/` go in `flowbook/kernel/tests/`. Each `tests/` directory must contain an `__init__.py` file.
 
-Frontend specs mirror the same convention: `*.spec.ts` files live in a `tests/` subdirectory next to the module (`src/flowbook/tests/`, `src/shared/tests/`, `src/tests/`), excluded from the production build. Lifecycle specs use the counting fakes in `src/flowbook/tests/testutils.ts` — see `FRONTEND_TESTING.md`.
+Frontend specs mirror the same convention: `*.spec.ts` files live in a `tests/` subdirectory next to the module (`src/flowbook/tests/`, `src/shared/tests/`, `src/tests/`), excluded from the production build. Lifecycle specs use the counting fakes in `src/flowbook/tests/testutils.ts`.
 
 **Cross-language parity fixtures**: the ▷ conflict relation and the staleness-reason vocabulary are implemented in BOTH Python and TypeScript. The shared fixtures in `src/flowbook/tests/fixtures/` are consumed by jest AND by `flowbook/kernel/tests/test_frontend_parity.py`. Adding a `ReasonType` or changing the ▷ matrix requires updating the fixture plus both implementations, or a test fails on the lagging side.
 
@@ -159,7 +159,7 @@ The server uses the modern **ExtensionApp** pattern (not legacy extension points
   - `CompareBaselineCommand` - Compare baseline vs FlowBook execution with timing/memory metrics
   - `ExecuteCommand` - Execute cells with reproducibility enforcement
   - `ExecuteBaseCommand` - Run all cells (requires kernel)
-- `kernel_manager.py` - `KernelConnectionManager` (cached per-kernel clients + per-kernel locks) and `FlowbookKernelClient`
+- `kernel_manager.py` - `KernelConnectionManager` (cached per-kernel clients + per-kernel locks) and `ServerKernelClient` (formerly `FlowbookKernelClient`; alias kept)
 - `kernel_helper.py` - `KernelHelper.execute_code` (shared-kernel aware; `on_foreign_msg` callback)
 
 The command-line interface lives in `flowbook/cli/` (not under `server/`).
@@ -187,11 +187,11 @@ The enforcer implements two instrumented transition rules:
 **[Inst-Run]**: When cell i executes, the enforcer:
 
 1. Records new read/write sets: R' = R[i := r], W' = W[i := w]
-2. Checks four **validity predicates** (all must pass):
+2. Checks four **validity predicates** (all must pass). Names follow the paper; code and wire identifiers keep the older names (`write_before_read`, `no_read_before_write`, `no_write_after_read`, i.e. `WRITE_BEFORE_READ` etc.):
    - `NoReadAndWrite(R', W', i)` — Rᵢ ∩ Wᵢ = ∅ (cell doesn't read and write same location)
-   - `WriteBeforeRead(R', W', i)` — Rᵢ ⊆ W\_{1..i-1} (reads only defined variables)
-   - `NoReadBeforeWrite(R', W', i)` — Rᵢ ∩ W\_{i+1..n} = ∅ (no forward contamination)
-   - `NoWriteAfterRead(R', W', i)` — Wᵢ ∩ R\_{1..i-1} = ∅ (no backward mutation)
+   - `WriteAboveRead(R', W', i)` — Rᵢ ⊆ W\_{1..i-1} (reads only defined variables)
+   - `NoReadAboveWrite(R', W', i)` — Rᵢ ∩ W\_{i+1..n} = ∅ (no forward contamination)
+   - `NoWriteBelowRead(R', W', i)` — Wᵢ ∩ R\_{1..i-1} = ∅ (no backward mutation)
 3. Checks `RecoverableMutation` — all diff-detected changes are in tracking writes
 4. If all predicates pass: marks cell i CLEAN, computes **staleness propagation**:
    - `ForwardStale(R, W, W', i, j)` — cell j > i reads/writes location that i wrote → mark stale
@@ -334,7 +334,7 @@ Exposes notebook reproducibility analysis as MCP tools for AI clients (e.g., Cla
 
 ### MCP ↔ JupyterLab Collaboration
 
-The MCP server and JupyterLab can share a single kernel and notebook document for real-time collaboration. Either can start first. See `MCP_ARCHITECTURE.md` for the full architecture document.
+The MCP server and JupyterLab can share a single kernel and notebook document for real-time collaboration. Either can start first.
 
 **Architecture:**
 
@@ -372,6 +372,8 @@ MCP syncs notebook state with JupyterLab via the Jupyter Contents API. With `jup
 - Both clients send `notebook_structure` and `cell_edited` to the kernel independently
 - This is safe because kernel handlers are idempotent
 - MCP polls IOPub on read operations (`get_cell`, `get_status`) to catch JupyterLab-initiated executions
+- Every kernel `metadata` message (including `cell_id == ""` structure updates and `cell_edited` replies) carries the absolute stale set; MCP replaces its `_stale_cells` with it, as the frontend does
+- Before every execute and structural tool (`move_cell`, `insert_cell`, `delete_cell`, `merge_cells`), MCP re-reads the live cell order from the Contents API (bypassing the refresh rate limit) so it never reverts a JupyterLab move it has not seen; without a Jupyter server it uses its in-memory order
 
 **Graceful Degradation:**
 
@@ -459,7 +461,7 @@ This normalization happens transparently at entry points:
 
 **MCP Server**:
 
-- Server entry point: `flowbook/mcp/server.py` (26 tools)
+- Server entry point: `flowbook/mcp/server.py` (32 tools)
 - Session management: `flowbook/mcp/session.py`
 - Jupyter server discovery: `flowbook/mcp/jupyter_config.py`
 - Kernel discovery: `flowbook/kernel_discovery.py`

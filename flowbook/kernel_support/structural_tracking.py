@@ -461,6 +461,27 @@ PANDAS_FUNCTIONS_TO_WRAP = [
 _structural_thread_local = threading.local()
 
 
+def _record_frame_structural_read(tracker: 'StructuralAccessTracker', df, name: str) -> None:
+    """Record a structural read of a DataFrame.
+
+    After the cell has written a column (or the column set) of ``df``, its
+    column set is the cell's own result: rerunning the cell alone writes the
+    same columns again, so the Cols(d) part of the read is not an input and
+    must not count as read-before-write (3.13: ``df['c'] = ...; df.head()``).
+    The row part is still an input, so a Cols-and-Rows attribute keeps a
+    Rows read ('len').
+    """
+    from flowbook.kernel.locations import COLS_READ_ATTRS, ROWS_READ_ATTRS
+    from flowbook.kernel_support.column_tracking import ColumnAccessTracker
+    col_tracker = ColumnAccessTracker._get_active_tracker()
+    if col_tracker is not None and col_tracker.wrote_columns(df):
+        if name in COLS_READ_ATTRS:
+            return
+        if name not in ROWS_READ_ATTRS:
+            name = 'len'
+    tracker.record_structural_read(tracker.key(df), name)
+
+
 class StructuralAccessTracker:
     """
     Tracks structural attribute/method access via monkey-patching.
@@ -722,11 +743,8 @@ class StructuralAccessTracker:
             tracker = StructuralAccessTracker._get_active_tracker()
             if tracker is not None:
                 # Track structural attributes
-                if name in DATAFRAME_STRUCTURAL_ATTRS:
-                    tracker.record_structural_read(tracker.key(df), name)
-                # Track when structural methods are accessed
-                elif name in DATAFRAME_STRUCTURAL_METHODS:
-                    tracker.record_structural_read(tracker.key(df), name)
+                if name in DATAFRAME_STRUCTURAL_ATTRS or name in DATAFRAME_STRUCTURAL_METHODS:
+                    _record_frame_structural_read(tracker, df, name)
             return result
 
         pd.DataFrame.__getattribute__ = tracked_getattribute
@@ -738,7 +756,7 @@ class StructuralAccessTracker:
         def tracked_len(df):
             tracker = StructuralAccessTracker._get_active_tracker()
             if tracker is not None:
-                tracker.record_structural_read(tracker.key(df), 'len')
+                _record_frame_structural_read(tracker, df, 'len')
             return original_len(df)
 
         pd.DataFrame.__len__ = tracked_len
@@ -750,7 +768,7 @@ class StructuralAccessTracker:
         def tracked_iter(df):
             tracker = StructuralAccessTracker._get_active_tracker()
             if tracker is not None:
-                tracker.record_structural_read(tracker.key(df), 'iter')
+                _record_frame_structural_read(tracker, df, 'iter')
             return original_iter(df)
 
         pd.DataFrame.__iter__ = tracked_iter
@@ -848,7 +866,7 @@ class StructuralAccessTracker:
         import warnings
         from pandas.errors import ChainedAssignmentError
         try:
-            from pandas.core.indexing import _LocIndexer, _iLocIndexer, _AtIndexer, _iAtIndexer, REF_COUNT_IDX
+            from pandas.core.indexing import _LocIndexer, _iLocIndexer, _AtIndexer, _iAtIndexer
             indexer_classes = [
                 ('_LocIndexer', _LocIndexer),
                 ('_iLocIndexer', _iLocIndexer),
@@ -872,13 +890,13 @@ class StructuralAccessTracker:
                     def wrapper(obj, *args, **kwargs):
                         # For __setitem__, check for chained assignment before proceeding
                         # Our wrapper chain adds 1 extra reference, so we adjust the threshold
-                        # from REF_COUNT_IDX (2) to REF_COUNT_IDX + 1 (3)
+                        # from 2 (the indexer and getrefcount's argument) to 3
                         if is_setitem:
                             # obj is the indexer (e.g., _iLocIndexer), obj.obj is the DataFrame/Series
                             target = getattr(obj, 'obj', None)
                             if target is not None:
                                 # Adjust threshold: pandas uses <= 2, we use <= 3 to account for wrapper
-                                if sys.getrefcount(target) <= REF_COUNT_IDX + 1:
+                                if sys.getrefcount(target) <= 3:
                                     warnings.warn(
                                         "A value is being set on a copy of a DataFrame or Series "
                                         "through chained assignment.\n"

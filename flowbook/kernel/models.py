@@ -2,7 +2,7 @@
 Data models for Reproducibility.
 
 This module defines the core data structures for the reproducibility system,
-mapping to the formal specification in main.tex and FORMAL_DEVELOPMENT.md.
+mapping to the formal specification in the supplement and FORMAL_DEVELOPMENT.md.
 """
 
 from dataclasses import dataclass, field
@@ -27,10 +27,10 @@ class ReasonType(str, Enum):
     - FORWARD_STALE: ForwardStale(R,W,i,j) - cell j>i reads location that i wrote
     - WRITE_OVERLAP: ForwardStale write part - cell j>i writes to location that i wrote
     - BACKWARD_STALE: BackwardStale(W,W',i,j) - cell j<i was last writer of removed write
-    - NO_READ_BEFORE_WRITE: ¬NoReadBeforeWrite - reads location written by later cell (forward contamination)
+    - NO_READ_BEFORE_WRITE: ¬NoReadAboveWrite - reads location written by later cell (forward contamination)
     - NO_READ_AND_WRITE: ¬NoReadAndWrite - cell reads and writes same location
-    - WRITE_BEFORE_READ: ¬WriteBeforeRead - reads user var not written by earlier cell
-    - NO_WRITE_AFTER_READ: ¬NoWriteAfterRead - wrote location read by earlier fresh cell
+    - WRITE_BEFORE_READ: ¬WriteAboveRead - reads user var not written by earlier cell
+    - NO_WRITE_AFTER_READ: ¬NoWriteBelowRead - wrote location read by earlier fresh cell
     """
 
     NEVER_EXECUTED = "never_executed"
@@ -45,6 +45,8 @@ class ReasonType(str, Enum):
     NO_WRITE_AFTER_READ = "no_write_after_read"  # was BACKWARD_MUTATION - cell wrote to location read by earlier cell
     UNRECOVERABLE_MUTATION = "unrecoverable_mutation"  # in-place mutation without rebinding
     STALE_READ = "stale_read"  # reads a location whose last writer is stale (opt-in, FLOWBOOK_REJECT_STALE_READS)
+    EXECUTION_ERROR = "execution_error"  # last run raised; state rolled back, recorded output is the error
+    ACCEPTED_VIOLATION = "accepted_violation"  # violation accepted via continue_after_violation (not rerun consistent)
 
 
 # =============================================================================
@@ -60,7 +62,7 @@ class ErrorType(str, Enum):
     """
     Type of reproducibility error (formal predicate violation).
 
-    Formal ref: main.tex §3.2, FORMAL_DEVELOPMENT.md §3.2 (lines 176-179)
+    Formal ref: supplement Def. 2.1, FORMAL_DEVELOPMENT.md §3.2 (lines 176-179)
 
     These correspond to the four validity predicates from [Inst-Run]:
     - NO_READ_AND_WRITE: Rᵢ ∩ Wᵢ = ∅ (cell reads and writes same location)
@@ -368,5 +370,7 @@ class CellStateSnapshot:
     execution_seq: Optional[int]
     structural_reads_values: Optional[Dict[str, Dict[str, str]]]
     typed_changes: Optional[List["Change"]]
+    fingerprint: Optional[str] = None
+    frame_columns: Optional[Dict[str, Any]] = None
 
 

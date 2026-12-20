@@ -5,7 +5,7 @@ FlowbookKernel - IPython kernel with Reproducibility enforcement.
 REPRODUCIBILITY - SPECIFICATION
 ================================================================================
 
-For a formal treatment with algorithms and proofs, see analysis.md in the
+For the formal treatment see FORMAL_DEVELOPMENT.md and the supplement in the
 project root. This docstring provides implementation-level documentation.
 
 Reproducibility ensures notebook reproducibility by enforcing dataflow rules that prevent
@@ -363,11 +363,29 @@ from flowbook.kernel_support.checkpoint import filter_user_namespace
 from flowbook.kernel_support.deepcopyable import check_deepcopyable
 from flowbook.kernel_support.timeout_handler import CellTimeoutHandler
 from flowbook.kernel_support import class_scope
-from flowbook.kernel_support.tracking import TrackingDict, rollback_module_bindings
+_SHELL_CELL_MAGIC = re.compile(r"%%(bash|sh|script|system)\b")
+_SHELL_CELL_WARNING = (
+    "Cell runs a shell cell magic: its file effects are not tracked, so FlowBook "
+    "treats it as writing every file (File(*)) and its other side effects are "
+    "outside the reproducibility guarantees."
+)
+
+
+def _expansion_names(cmd: str):
+    """Identifiers IPython's var_expand may substitute in ``cmd`` ({expr}, $name)."""
+    names = set(re.findall(r"\$\{?([A-Za-z_]\w*)", cmd))
+    for expr in re.findall(r"\{([^{}]*)\}", cmd):
+        names.update(re.findall(r"(?<![.\w'\"])([A-Za-z_]\w*)", expr))
+    return names
+
+
+from flowbook.kernel_support.tracking import (
+    TrackingDict, install_main_module_tracking, rollback_module_bindings,
+)
 from flowbook.util.cell_index import index_to_alpha
 from flowbook.util.output import error, log, timer, output
 
-from flowbook.kernel.models import ReproducibilityMetadata
+from flowbook.kernel.models import ErrorType, ReproducibilityError, ReproducibilityMetadata
 from flowbook.kernel.protocol import (
     COMM_TARGET,
     IOPUB_MSG_TYPE,
@@ -459,6 +477,7 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
         # Reproducibility enforcement
         self._enforcer = ReproducibilityEnforcer(self._checkpoint)
+        self._enforcer.set_namespace(self.shell.user_ns)
 
         # Continue after violation flag (default: stop on violation)
         self._continue_after_violation: bool = False
@@ -564,6 +583,51 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
     # by magic command wrappers)
     # =========================================================================
 
+    def _report_undefined_name(self, result: dict) -> None:
+        """A NameError for a name no cell above writes is a WriteAboveRead
+        violation (paper Fig. 3.2); report it as one (AUDIT-25)."""
+        import re as _re
+        if result.get("ename") != "NameError":
+            return
+        m = _re.search(r"name '([^']+)' is not defined", str(result.get("evalue", "")))
+        if not m:
+            return
+        name = m.group(1)
+        order = self._enforcer.cell_order
+        pos = order.index(self._cell_id) if self._cell_id in order else len(order)
+        state = self._enforcer._notebook_state
+        for cid in order[:pos]:
+            t = state.get_tracking(cid)
+            if t is not None and name in (t.writes or set()):
+                return
+        alpha = index_to_alpha(pos) if self._cell_id in order else self._cell_id
+        err = ReproducibilityError(
+            error_type=ErrorType.WRITE_BEFORE_READ,
+            cell_id=self._cell_id,
+            locations=[name],
+            message=f"Cell {alpha} reads {name} not written by any cell above",
+        )
+        self._send_predicate_violation(err, accepted=False)
+
+    def _send_stale_update(self) -> None:
+        """Send the current stale set and reasons (cell_id "": not a cell's
+        own metadata). Clients replace their stale set with it."""
+        try:
+            state = self._enforcer._notebook_state
+            metadata = ReproducibilityMetadata(
+                cell_id="",
+                execution_seq=self._enforcer.seq_counter,
+                read_locs=[],
+                write_locs=[],
+                changed_locs=[],
+                stale_cells=state.get_stale_cells(),
+                cell_order=self._enforcer.cell_order,
+                staleness_reasons=state.get_all_reasons(),
+            )
+            self._send_flowbook_message(build_metadata_message(metadata))
+        except Exception as e:  # pragma: no cover - defensive
+            log(f"[stale_update] ERROR: {e}")
+
     def _process_structure_update(self, cell_order: list) -> None:
         """Process a notebook_structure command with a structured cell order list.
 
@@ -641,6 +705,11 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         marked stale, preserving the conservative legacy behavior.
         """
         if not cell_id:
+            return
+        if not self._enforcer._notebook_state.has_record(cell_id):
+            # A cell the kernel never ran: nothing to invalidate. Clients
+            # report every edit (the frontend cannot know which cells ran
+            # before a page reload or on another client: AUDIT-F3).
             return
 
         new_fp = self._source_fingerprint(source) if source is not None else None
@@ -772,9 +841,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         Control whether execution continues after Reproducibility violations.
 
         Usage:
-            %continue_after_violation        - Enable (continue after violations, default)
-            %continue_after_violation on     - Enable (continue after violations)
-            %continue_after_violation off    - Disable (stop on violation)
+            %continue_after_violation        - Enable (no argument = on)
+            %continue_after_violation on     - Enable: keep the run, mark the cell
+                                               STALE (accepted_violation)
+            %continue_after_violation off    - Disable (default): reject and roll back
             %continue_after_violation ?      - Show current status
         """
         arg = line.strip().lower()
@@ -1268,6 +1338,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
             # Create TrackingDict wrapping user_global_ns
             tracking_dict = TrackingDict(self.shell.user_global_ns)
             self.shell.user_ns = tracking_dict
+            if getattr(self, "_enforcer", None) is not None:
+                self._enforcer.set_namespace(tracking_dict)
 
             # Patch run_code to use TrackingDict for both globals and locals
             self._patch_run_code(tracking_dict)
@@ -1277,8 +1349,17 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
             self._patch_transform_cell(tracking_dict)
 
             # Patch var_expand so the namespace copy behind `!cmd` lines and
-            # magic arguments is neither recorded nor read-blocked
+            # magic arguments is not recorded wholesale; only the names the
+            # expansion uses are reads (T7)
             self._patch_var_expand(tracking_dict)
+
+            # The display hook's bookkeeping reads (_, __, ___, _oh) are not
+            # user reads; its writes of _, __, ___ are (T5)
+            self._patch_displayhook(tracking_dict)
+
+            # `__main__.x` / sys.modules['__main__'].x go through the
+            # TrackingDict while a cell is tracked (T6)
+            install_main_module_tracking(self.shell.user_module, tracking_dict)
 
             # Route class-body name loads through TrackingDict.__getitem__ so
             # a class body's reads of notebook variables are tracked (a class
@@ -1336,10 +1417,46 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         def var_expand_untracked(cmd, depth=0, **kwargs):
             # depth + 1: skip this wrapper's frame so IPython still expands
             # against the caller's locals
+            tracking = tracking_dict._tracking_enabled
             with tracking_dict.suspended():
-                return original_var_expand(cmd, depth + 1, **kwargs)
+                expanded = original_var_expand(cmd, depth + 1, **kwargs)
+            if tracking and expanded != cmd:
+                # The names the expansion used are reads of the cell (T7)
+                for name in _expansion_names(cmd):
+                    if name in tracking_dict._real_ns:
+                        tracking_dict.get(name)
+            return expanded
 
         shell.var_expand = var_expand_untracked
+
+    def _patch_displayhook(self, tracking_dict: TrackingDict) -> None:
+        """Run the display hook's namespace update without recording its reads.
+
+        IPython's display hook reads ``_``, ``__``, ``___`` and ``_oh`` to
+        decide what to update. Those are bookkeeping, not reads by the cell
+        (recorded, they make every expression cell read and write ``_``). Its
+        rebinding of ``_``, ``__`` and ``___`` is recorded as a write, so a
+        later cell that reads ``_`` depends on this cell (T5).
+        """
+        hook = getattr(self.shell, "displayhook", None)
+        if hook is None or not hasattr(hook, "update_user_ns"):
+            return
+        original = hook.update_user_ns
+        names = ("_", "__", "___")
+
+        def update_user_ns(result):
+            tracking = tracking_dict._tracking_enabled
+            real = tracking_dict._real_ns
+            before = {n: real.get(n) for n in names}
+            with tracking_dict.suspended():
+                original(result)
+            if tracking:
+                for n in names:
+                    if real.get(n) is not before[n]:
+                        tracking_dict._prev_bindings.setdefault(n, before[n])
+                        tracking_dict._writes.add(n)
+
+        hook.update_user_ns = update_user_ns
 
     def _patch_run_code(self, tracking_dict: TrackingDict) -> None:
         """
@@ -1448,6 +1565,20 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
         with timer(message=f"do_execute: {self._cell_id}"):
             try:
+                # Ambient names (WriteAboveRead exemption, AUDIT-2): whatever the
+                # user namespace holds before the first execution (IPython's
+                # In/Out/get_ipython/exit, startup-file names). Captured once.
+                if not getattr(self, "_ambient_captured", False):
+                    self._ambient_captured = True
+                    try:
+                        self._enforcer.add_ambient(
+                            set(dict.keys(self.shell.user_ns))
+                            if isinstance(self.shell.user_ns, dict)
+                            else set(self.shell.user_ns.keys())
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive
+                        log(f"[Ambient] could not capture startup names: {exc}")
+
                 # Who is driving this execution (default human). Clients that
                 # act on behalf of an LLM send actor="ai" in execute metadata.
                 self._actor = (cell_meta or {}).get("actor", "user")
@@ -1464,6 +1595,15 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 # Capture the raw source (before magic stripping) for the [Inst-Edit]
                 # fingerprint, so it matches the source the frontend/MCP send on edit.
                 original_code = code
+
+                # [Inst-Edit] on every execute (AUDIT-20): if the source differs
+                # from what this cell last committed, the cell was edited even
+                # if no client sent cell_edited (debounce, reload, a moved cell,
+                # a non-FlowBook client). Apply the edit before running.
+                if self._cell_id and self._enforcer._notebook_state.has_record(self._cell_id):
+                    _stored_fp = self._enforcer.get_fingerprint(self._cell_id)
+                    if _stored_fp is None or _stored_fp != self._source_fingerprint(original_code):
+                        self._enforcer.mark_cell_edited(self._cell_id)
 
                 # Check for notebook_structure magic (parse and remove if present)
                 code = self._process_structure_magic(code)
@@ -1594,10 +1734,19 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                             file_tracking.file_reads_before_writes
                         )
                         tracking.file_writes = file_tracking.file_writes
+
+                    # %%bash / %%sh / %%script / %%system run a subprocess whose
+                    # file effects FlowBook cannot see: conservatively a write
+                    # of every file, File(*), plus a visible warning (T9).
+                    if tracking is not None and _SHELL_CELL_MAGIC.match(code.lstrip()):
+                        tracking.file_writes = set(tracking.file_writes or set()) | {"*"}
+                        self._shell_cell_warning = True
                 except KeyboardInterrupt:
                     # Timeout occurred - restore pre-state
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
                     self._apply_restore_memo()
+                    if self._cell_id:
+                        self._enforcer.mark_execution_error(self._cell_id)
                     return self._handle_timeout_error(timeout)
                 finally:
                     timeout_handler.cancel()
@@ -1608,6 +1757,12 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 if result.get("status") == "error":
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
                     self._apply_restore_memo()
+                    # The recorded output is now a traceback: the cell is STALE
+                    # (AUDIT-20), and clients learn the current stale set.
+                    if self._cell_id:
+                        self._enforcer.mark_execution_error(self._cell_id)
+                        self._report_undefined_name(result)
+                        self._send_stale_update()
                     return result
 
                 # Add uncopyable variables to writes if configured (conservative soundness)
@@ -1621,6 +1776,17 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 # NOTE: We diff pre_checkpoint against the live namespace (user_ns)
                 # instead of creating a post-checkpoint. This eliminates ~50% of
                 # checkpoint overhead by avoiding the second deep copy.
+                if tracking and not self._cell_id:
+                    # No cell id (console, debugger, inspector): an anonymous
+                    # cell above every cell (AUDIT-6).
+                    try:
+                        self._enforcer.check_anonymous(
+                            pre_checkpoint, self.shell.user_ns, tracking
+                        )
+                        self._send_stale_update()
+                    finally:
+                        self._checkpoints.delete(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
+
                 if tracking and self._cell_id:
                     # Capture stale cells before check to compute newly stale
                     stale_before = set(self._enforcer.get_stale_cells())
@@ -1635,7 +1801,7 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
                     # Handle formal predicate violations
                     # When continue_after_violation=False: rollback and return error (rejected)
-                    # When continue_after_violation=True: continue, cell stays CLEAN (accepted)
+                    # When continue_after_violation=True: keep the run; the cell is STALE, never CLEAN
                     if sdc_result and sdc_result.has_errors():
                         if not self._continue_after_violation:
                             # Modules are not checkpointed, so undo the imports
@@ -1649,6 +1815,13 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
                             # ROLLBACK: Restore enforcer analysis state
                             self._enforcer.rollback_last_check()
+                            # Clients treat stale_cells as the absolute stale
+                            # set, so report the current one, not check()'s
+                            # (empty) propagation result (AUDIT-10).
+                            sdc_result.stale_cells = self._enforcer.get_stale_cells()
+                            sdc_result.staleness_reasons = (
+                                self._enforcer._notebook_state.get_all_reasons()
+                            )
 
                             # Send ALL violations to frontend (rejected)
                             for err in sdc_result.errors:
@@ -1793,7 +1966,7 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            if stripped.startswith("%diagnostic"):
+            if re.match(r"%diagnostic(\s|$)", stripped):
                 # Found the magic - remove it and return remaining code
                 remaining_lines = lines[:i] + lines[i + 1 :]
                 return "\n".join(remaining_lines), True
@@ -1897,14 +2070,39 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
     # here or is one of FlowBook's own control magics; anything else (%time,
     # %timeit, %prun, %run, %store, %reset, %xdel, %aimport, %env, %cd, ...)
     # runs through the normal checkpoint/diff path.
+    #
+    # Inspectors (%who, %whos, %pinfo, %psource, ...) read the namespace and are
+    # tracked like code (T8). Configuration magics change how later cells run
+    # or print; they are untracked but write a pseudo-location `%name` that
+    # every tracked cell reads (_CONFIG_MAGICS, T8).
     _STATE_FREE_MAGICS = frozenset({
-        "matplotlib", "config", "load_ext", "reload_ext", "unload_ext",
-        "autoreload", "pwd", "who", "whos", "who_ls", "lsmagic", "magic",
-        "quickref", "history", "hist", "pip", "conda", "mamba", "micromamba",
-        "pinfo", "pinfo2", "psearch", "pdoc", "pdef", "psource", "pfile",
-        "colors", "xmode", "precision", "automagic", "autocall", "autosave",
-        "page", "dirs", "dhist", "load",
+        "pwd", "lsmagic", "magic", "quickref", "history", "hist",
+        "pip", "conda", "mamba", "micromamba", "autosave", "page", "dirs",
+        "dhist", "load",
     })
+
+    _CONFIG_MAGICS = frozenset({
+        "matplotlib", "config", "load_ext", "reload_ext", "unload_ext",
+        "autoreload", "colors", "xmode", "precision", "automagic", "autocall",
+    })
+
+    def _config_magic_writes(self, code: str) -> frozenset:
+        """Pseudo-locations ``%name`` written by the configuration magics in a
+        magic-only cell. ``%matplotlib inline`` selects Jupyter's default
+        backend and writes nothing."""
+        from flowbook.kernel.locations import WriteLoc
+        out = set()
+        for raw in code.strip().split("\n"):
+            line = raw.strip()
+            if not line.startswith("%") or line.startswith("%%"):
+                continue
+            parts = line[1:].split()
+            if not parts or parts[0] not in self._CONFIG_MAGICS:
+                continue
+            if parts[0] == "matplotlib" and parts[1:] in (["inline"], []):
+                continue
+            out.add(WriteLoc.var("%" + parts[0]))
+        return frozenset(out)
 
     def _own_magic_names(self) -> frozenset:
         """Names of the line magics FlowBook itself registers (control magics)."""
@@ -1936,7 +2134,8 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                 parts = line[1:].split(None, 1)
                 name = parts[0] if parts else ""
                 if allowed is None:
-                    allowed = self._STATE_FREE_MAGICS | self._own_magic_names()
+                    allowed = (self._STATE_FREE_MAGICS | self._CONFIG_MAGICS
+                               | self._own_magic_names())
                 if name in allowed:
                     continue
             return False
@@ -1969,25 +2168,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
         )
 
         if self._cell_id:
-            state = self._enforcer._notebook_state
-
-            # Capture old writes BEFORE clearing — needed for ForwardStale propagation
-            old_writes = state.writes.get(self._cell_id, frozenset())
-
-            # Clear R/W: this cell has no reads or writes now
-            state.reads[self._cell_id] = frozenset()
-            state.writes[self._cell_id] = frozenset()
-            state.tracking_data.pop(self._cell_id, None)
-            state.typed_changes.pop(self._cell_id, None)
-
-            # Propagate ForwardStale for removed writes:
-            # If the cell previously wrote x and now doesn't, cells reading x
-            # or writing x must become stale.
-            if old_writes:
-                state.propagate_staleness(self._cell_id, old_writes)
-
-            # Mark clean AFTER propagation (so this cell isn't self-staled)
-            state.set_clean(self._cell_id)
+            # R = W = ∅ now: forward and backward staleness for the dropped
+            # writes, exactly as check() would (AUDIT-21).
+            self._enforcer.record_empty_execution(
+                self._cell_id, writes=self._config_magic_writes(code))
 
         # Shell escape hatch, made visible (audit): `!cmd` lines run
         # subprocesses whose file/environment effects FlowBook cannot track
@@ -2048,7 +2232,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
     ) -> None:
         """Display execution timing and Reproducibility metadata."""
         # Build metadata for display
-        structural_warnings = sdc_result.structural_warnings if sdc_result else []
+        structural_warnings = list(sdc_result.structural_warnings) if sdc_result else []
+        if getattr(self, "_shell_cell_warning", False):
+            self._shell_cell_warning = False
+            structural_warnings.append(_SHELL_CELL_WARNING)
 
         metadata = ReproducibilityMetadata(
             cell_id=self._cell_id or "",

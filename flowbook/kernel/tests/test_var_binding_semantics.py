@@ -350,7 +350,7 @@ class TestBackwardMutationBindingSemantics:
         self.helper.set_cell_order(["a", "b"])
 
     def test_col_write_no_violation_for_var_reader(self):
-        """A reads Var(df). B writes Col(df, price) in place. No NoWriteAfterRead.
+        """A reads Var(df). B writes Col(df, price) in place. No NoWriteBelowRead.
 
         B is simulated faithfully as an in-place column write on the SAME
         object A read: "df" is NOT in tracking.writes (no rebinding — a
@@ -550,7 +550,7 @@ class TestEndToEndMethodStaleness:
         # B reads Col(df, x), C wrote Col(df, x) → ForwardStale
         # But C is after B, so this is ForwardStale from C's writes
         # Actually, C is below B but the check for C's write staling B
-        # would be in B's forward contamination check (NoReadBeforeWrite)
+        # would be in B's forward contamination check (NoReadAboveWrite)
         # or C's forward staleness propagation.
 
     def test_binding_only_reader_not_staled(self):

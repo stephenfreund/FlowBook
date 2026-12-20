@@ -144,10 +144,16 @@ export class FlowbookToolbarExtension implements DocumentRegistry.IWidgetExtensi
         codeIdx++;
         const codeModel = cell.model as ICodeCellModel;
         const source = codeModel.sharedModel.getSource();
-        if (!source || source.trim() === '') {
-          continue;
-        }
         const cellId = cell.model.id;
+        if (!source || source.trim() === '') {
+          // An emptied cell the kernel still has a run of is stale and must
+          // be run (the hook sends it to the kernel) so its old writes stop
+          // counting (AUDIT-F5); a never-run empty cell is skipped.
+          const ranBefore = cell.model.getMetadata('flowbook') !== undefined;
+          if (!(ranBefore && staleCells.has(cellId))) {
+            continue;
+          }
+        }
         const needsRun =
           staleCells.has(cellId) || codeModel.executionCount === null;
         if (needsRun) {

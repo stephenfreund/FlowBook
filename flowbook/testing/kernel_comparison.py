@@ -16,7 +16,7 @@ from jupyter_client import KernelManager
 
 from flowbook import make_kernels
 from flowbook.cli.helpers import start_kernel
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.testing.notebook_loader import Cell
 from flowbook.util.output import log, timer
 
@@ -54,7 +54,7 @@ class ComparisonResult:
     results: Dict[KernelType, KernelResult] = field(default_factory=dict)
 
 
-def create_kernel(kernel_name: str) -> Tuple[KernelManager, FlowbookKernelClient]:
+def create_kernel(kernel_name: str) -> Tuple[KernelManager, ServerKernelClient]:
     """
     Start a kernel using jupyter_client.KernelManager.
 
@@ -62,7 +62,7 @@ def create_kernel(kernel_name: str) -> Tuple[KernelManager, FlowbookKernelClient
         kernel_name: Name of kernel to start (e.g., 'python3', 'flowbook_kernel')
 
     Returns:
-        Tuple of (KernelManager, FlowbookKernelClient)
+        Tuple of (KernelManager, ServerKernelClient)
 
     Raises:
         Exception: If kernel fails to start after max attempts
@@ -74,7 +74,7 @@ def create_kernel(kernel_name: str) -> Tuple[KernelManager, FlowbookKernelClient
 
 def cleanup_kernel(
     kernel_manager: Optional[KernelManager],
-    kernel_client: Optional[FlowbookKernelClient]
+    kernel_client: Optional[ServerKernelClient]
 ) -> None:
     """
     Clean up kernel resources.
@@ -105,7 +105,7 @@ def cleanup_kernel(
 
 
 def execute_cell_timed(
-    kernel_client: FlowbookKernelClient,
+    kernel_client: ServerKernelClient,
     cell: Cell,
     timeout: float
 ) -> CellTiming:
@@ -180,7 +180,7 @@ def execute_cell_timed(
     )
 
 
-def _wait_for_idle(kernel_client: FlowbookKernelClient, msg_id: str, timeout: float) -> bool:
+def _wait_for_idle(kernel_client: ServerKernelClient, msg_id: str, timeout: float) -> bool:
     """Wait for kernel to become idle after an execution."""
     start_time = time.time()
     while True:

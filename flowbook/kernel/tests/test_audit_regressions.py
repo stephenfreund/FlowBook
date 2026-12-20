@@ -191,14 +191,14 @@ class TestCanonicalWriteSet:
     """Audit item 6: one canonical Wᵢ builder (compute_cell_write_locs) for
     all predicates and staleness. These cover the M3/M4 gaps the divergent
     builders caused: tracked writes checked even with an empty diff, and
-    structural/file writes visible to NoReadAndWrite/NoWriteAfterRead."""
+    structural/file writes visible to NoReadAndWrite/NoWriteBelowRead."""
 
     def setup_method(self):
         self.helper = ReproducibilityTestHelper()
         self.helper.set_cell_order(["a", "b", "c"])
 
     def test_file_write_after_read_is_violation(self):
-        # a reads data.csv; c (below) writes data.csv → NoWriteAfterRead.
+        # a reads data.csv; c (below) writes data.csv → NoWriteBelowRead.
         from flowbook.kernel_support.models import TrackingData
 
         self.helper.save_pre_checkpoint("a", {})
@@ -223,7 +223,7 @@ class TestCanonicalWriteSet:
         )
         assert any(
             e.error_type.value == "no_write_after_read" for e in result.errors
-        ), f"file write below a file reader must violate NoWriteAfterRead; got {result.errors}"
+        ), f"file write below a file reader must violate NoWriteBelowRead; got {result.errors}"
 
     def test_idempotent_column_rewrite_still_conflicts(self):
         # b reads df['x']; c rewrites df['x'] with IDENTICAL values (empty

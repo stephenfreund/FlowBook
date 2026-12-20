@@ -394,9 +394,12 @@ class TestComplexReorderings:
         # But wait - B moved from position 1 to 3, and C moved from 2 to 1
         # B's dependency on A is still satisfied (A at 0, B at 3)
         # D's dependency on C is still satisfied (C at 1, D at 4)
-        # So neither should be stale!
-        assert "b" not in result.newly_stale
-        assert "d" not in result.newly_stale
+        # Under MOVE = DELETE + INSERT (AUDIT-1, D-E) the cells outside a
+        # longest common subsequence of the two orders are moved and become
+        # stale; cells kept in place whose inputs are unchanged stay clean.
+        moved = {m.cell_id for m in result.delta.moved}
+        assert len(moved) == 2                     # a, c, e | b, d: two cells moved
+        assert set(result.newly_stale) == moved
 
 
 class TestCascadeEffects:

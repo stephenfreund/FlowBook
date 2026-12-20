@@ -164,6 +164,7 @@ def _inflate_dtypes(df: pd.DataFrame) -> pd.DataFrame:
 # Tests
 # ---------------------------------------------------------------------------
 
+@pytest.mark.serial  # builds multi-GB frames; several at once exhaust a CI runner
 class TestCheckpointInflation:
     """Verify get_or_convert uses _fsproxy_slow to avoid dtype inflation."""
 

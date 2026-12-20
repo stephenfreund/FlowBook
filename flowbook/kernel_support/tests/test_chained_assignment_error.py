@@ -11,7 +11,7 @@ import pytest
 from jupyter_client import KernelManager
 
 from flowbook import make_kernels
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 
 
 @pytest.fixture
@@ -22,7 +22,7 @@ def flowbook_kernel():
     kernel_manager = KernelManager(kernel_name="flowbook_kernel")
     kernel_manager.start_kernel()
 
-    kernel_client = FlowbookKernelClient(kernel_id=kernel_manager.kernel_id)
+    kernel_client = ServerKernelClient(kernel_id=kernel_manager.kernel_id)
     kernel_client.load_connection_info(kernel_manager.get_connection_info())
     kernel_client.start_channels()
 
@@ -67,8 +67,11 @@ def execute_and_get_result(kernel_client, code, cell_id="test"):
         elif msg_type == "status" and msg["content"]["execution_state"] == "idle":
             break
 
-    # Get execute_reply
-    reply = kernel_client.get_shell_msg(timeout=10)
+    # Get the execute_reply of this request (replies to others may be queued)
+    while True:
+        reply = kernel_client.get_shell_msg(timeout=10)
+        if reply["parent_header"].get("msg_id") == msg_id:
+            break
 
     return {
         "outputs": outputs,

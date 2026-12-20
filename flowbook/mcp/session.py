@@ -33,7 +33,7 @@ import urllib.request
 from flowbook.mcp.jupyter_config import discover_jupyter_server, discover_jupyter_server_root
 from flowbook.util.cell_ids import normalize_notebook_alpha, next_insertion_id
 from flowbook.server.kernel_helper import KernelHelper, extract_flowbook_metadata
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.scripts.fix_repro_errors import (
     rename_variable_in_code,
     find_actual_variable_name,
@@ -229,7 +229,7 @@ class NotebookSession:
         self.notebook: Optional[Dict[str, Any]] = None
         self.notebook_path: Optional[str] = None
         self.kernel_manager = None
-        self.kernel_client: Optional[FlowbookKernelClient] = None
+        self.kernel_client: Optional[ServerKernelClient] = None
         self._owns_kernel: bool = False  # True if we started the kernel
         self._jupyter_server_url: Optional[str] = None
         self._jupyter_token: Optional[str] = None
@@ -587,18 +587,24 @@ class NotebookSession:
             logger.debug(f"Contents API fetch failed: {e}")
             return None
 
-    def _refresh_from_contents_api(self) -> None:
+    def _refresh_from_contents_api(self, force: bool = False) -> None:
         """Refresh in-memory notebook from the Jupyter Contents API.
 
         Merges cell sources from the API response into self.notebook["cells"],
         preserving MCP-local state (outputs, execution_count, flowbook metadata).
-        Also handles structural changes (cells added/deleted in JupyterLab).
-        Rate-limited to avoid excessive API calls.
+        Also handles structural changes (cells added/deleted/moved in
+        JupyterLab), telling the kernel the live order.
+        Rate-limited to avoid excessive API calls unless ``force`` is set;
+        callers that are about to send a cell order to the shared kernel
+        use ``_refresh_live_order`` (force=True) so a JupyterLab move MCP
+        has not seen yet is not reverted by MCP's stale order (AUDIT-22).
+        Best-effort: without a Jupyter server this is a no-op and the
+        in-memory order is used.
         """
         if not self._jupyter_contents_path:
             return
         now = time.time()
-        if now - self._last_contents_refresh < 0.2:
+        if not force and now - self._last_contents_refresh < 0.2:
             return
         self._last_contents_refresh = now
 
@@ -664,21 +670,9 @@ class NotebookSession:
 
         self.notebook["cells"] = new_cells
 
-        # Notify kernel of new cell order. Notification-only send: we don't
-        # consume the reply, and it queues behind whatever the shared kernel
-        # is currently running, so a long JupyterLab cell blocks MCP for up
-        # to this timeout (audit R6) — keep it short.
+        # Notify kernel of the live cell order.
         if self.kernel_client:
-            new_order = [
-                c["id"] for c in new_cells if c.get("cell_type") == "code"
-            ]
-            KernelHelper.execute_code(
-                self.kernel_client, "", timeout=3, store_history=False,
-                flowbook_msg={
-                    "type": "notebook_structure", "cell_order": new_order
-                },
-                on_foreign_msg=self._process_iopub_msg,
-            )
+            self._send_structure(self.get_cell_order())
 
         # Clean up tracking for removed cells
         for rid in removed_ids:
@@ -686,6 +680,10 @@ class NotebookSession:
             self.cell_flowbook_meta.pop(rid, None)
             self.cell_status.pop(rid, None)
             self._stale_cells.discard(rid)
+
+    def _refresh_live_order(self) -> None:
+        """Re-read the live cell order before sending one to the kernel (AUDIT-22)."""
+        self._refresh_from_contents_api(force=True)
 
     def refresh_from_jupyter(self) -> None:
         """Public API to refresh notebook from JupyterLab (via Contents API)."""
@@ -729,20 +727,54 @@ class NotebookSession:
         arrive WHILE an MCP execution is in flight would otherwise be drained
         off the shared IOPub socket and lost).
         """
-        msg_type = msg.get("msg_type", "")
+        msg_type = msg.get("msg_type") or msg.get("header", {}).get("msg_type", "")
         if msg_type != "flowbook_update":
             return
         content = msg.get("content", {})
-        data = content.get("data", content)
-        if isinstance(data, dict) and data.get("type") == "metadata":
-            cell_id = data.get("cell_id")
-            if cell_id:
-                self.cell_flowbook_meta[cell_id] = data
-                self.executed_cells.add(cell_id)
-                stale = set(data.get("stale_cells", []))
-                self._stale_cells = (self._stale_cells | stale) - {cell_id}
-                # Update cell outputs if we have them
-                # (outputs come via separate IOPub messages, not flowbook_update)
+        # The kernel sends {"flowbook": <protocol msg>}; older callers and
+        # tests use {"data": ...}.
+        data = content.get("flowbook") or content.get("data") or content
+        if not (isinstance(data, dict) and data.get("type") == "metadata"):
+            return
+        cell_id = data.get("cell_id")
+        if cell_id and not self._is_notification_metadata(msg, data):
+            self.cell_flowbook_meta[cell_id] = data
+            self.executed_cells.add(cell_id)
+        # (outputs come via separate IOPub messages, not flowbook_update)
+        self._apply_stale_set(data)
+
+    def _apply_stale_set(self, fb_meta: Optional[Dict[str, Any]]) -> None:
+        """Adopt the kernel's stale set from a metadata message (AUDIT-23).
+
+        Every ``metadata`` message carries the kernel's ABSOLUTE stale set,
+        whatever its ``cell_id`` (an executed cell, an edited cell, or ""
+        for structure updates and sync). Replace ours with it, as the
+        frontend's StalenessManager does; merging with the old set and
+        dropping ``cell_id`` lost cells a ``cell_edited`` had just made
+        stale and ignored structure-driven staleness entirely.
+        """
+        if isinstance(fb_meta, dict) and "stale_cells" in fb_meta:
+            self._stale_cells = set(fb_meta.get("stale_cells") or [])
+
+    def _is_notification_metadata(
+        self, msg: Dict[str, Any], data: Dict[str, Any]
+    ) -> bool:
+        """True if ``data`` reports an edit/structure change, not an execution.
+
+        A ``cell_edited`` reply names the edited cell but has no reads,
+        writes or timing; storing it would erase the cell's last-execution
+        metadata. Frontend notifications arrive as replies to a comm_msg.
+        """
+        parent_type = msg.get("parent_header", {}).get("msg_type")
+        if parent_type == "comm_msg":
+            return True
+        cell_id = data.get("cell_id")
+        looks_empty = not (
+            data.get("read_locs") or data.get("write_locs")
+            or data.get("changed_locs") or data.get("errors")
+            or data.get("execute_duration_ms")
+        )
+        return looks_empty and cell_id in self.executed_cells
 
     def _poll_iopub(self) -> None:
         """Drain pending IOPub messages to catch external executions.
@@ -936,7 +968,9 @@ class NotebookSession:
         """
         timeout = default_cell_timeout() if timeout is None else timeout
         self._require_loaded()
-        self._refresh_from_contents_api()
+        # The execute request carries MCP's cell order, which the kernel
+        # adopts; re-read the live order first (AUDIT-22).
+        self._refresh_live_order()
         _, cell = self._find_cell(cell_id)
         if cell.get("cell_type") != "code":
             return {"cell_id": cell_id, "error": "Not a code cell"}
@@ -971,9 +1005,8 @@ class NotebookSession:
         fb_meta = extract_flowbook_metadata(result)
         if fb_meta:
             self.cell_flowbook_meta[cell_id] = fb_meta
-            # Update stale cell tracking
-            stale = set(fb_meta.get("stale_cells", []))
-            self._stale_cells = (self._stale_cells | stale) - {cell_id}
+            # The kernel's stale set is absolute (AUDIT-23).
+            self._apply_stale_set(fb_meta)
 
         # Track execution status
         if result["status"] == "error":
@@ -1210,36 +1243,47 @@ class NotebookSession:
             on_foreign_msg=self._process_iopub_msg,
         )
 
-        if new_source is None:
-            # Legacy/refactor path: the edit is always meaningful.
-            self._stale_cells.add(cell_id)
-            return
-
-        # Source provided: the kernel decides. It emits a metadata message only
-        # when the edit changes the cell's status; reconcile from that reply.
+        # The kernel emits a metadata message only when the edit changes the
+        # stale set; its stale_cells is the absolute set (AUDIT-23).
         fb = extract_flowbook_metadata(result)
-        if fb is not None:
-            if cell_id in set(fb.get("stale_cells", [])):
-                self._stale_cells.add(cell_id)
-            else:
-                self._stale_cells.discard(cell_id)
-        # No metadata reply → cosmetic no-op; leave staleness unchanged.
+        self._apply_stale_set(fb)
 
-    def _notify_structure(self) -> None:
-        """Tell the kernel the current code-cell order (after a structural edit)."""
-        new_order = self.get_cell_order()
-        # Notification-only send: we don't consume the reply, and it queues
-        # behind whatever the shared kernel is currently running, so a long
-        # JupyterLab cell blocks MCP for up to this timeout (audit R6) —
-        # keep it short.
-        KernelHelper.execute_code(
+        if new_source is None:
+            # Legacy/refactor path: the edit is always meaningful. Mirror the
+            # kernel optimistically even if its reply did not arrive in time.
+            self._stale_cells.add(cell_id)
+        # Source provided and no metadata reply → cosmetic no-op; leave
+        # staleness unchanged.
+
+    def _send_structure(self, cell_order: List[str]) -> None:
+        """Send ``notebook_structure`` and adopt the kernel's stale set.
+
+        When the new order makes cells stale (a move, delete or insert), the
+        kernel replies with ``cell_id == ""`` metadata carrying the absolute
+        stale set; apply it (AUDIT-23). The send queues behind whatever the
+        shared kernel is currently running, so a long JupyterLab cell blocks
+        MCP for up to this timeout (audit R6) — keep it short. A reply that
+        misses the timeout is picked up later by ``_poll_iopub``.
+        """
+        result = KernelHelper.execute_code(
             self.kernel_client,
             "",
             timeout=3,
             store_history=False,
-            flowbook_msg={"type": "notebook_structure", "cell_order": new_order},
+            flowbook_msg={"type": "notebook_structure", "cell_order": cell_order},
             on_foreign_msg=self._process_iopub_msg,
         )
+        self._apply_stale_set(extract_flowbook_metadata(result))
+
+    def _notify_structure(self) -> None:
+        """Tell the kernel the current code-cell order (after a structural edit).
+
+        Does NOT re-read the Contents API: callers have just changed the
+        in-memory structure (refreshed from the live document at the start
+        of the tool) and not yet pushed it, so a re-read here would revert
+        MCP's own edit.
+        """
+        self._send_structure(self.get_cell_order())
 
     def edit_cell(self, cell_id: str, new_source: str) -> Dict[str, Any]:
         """Update a cell's source and mark it stale if previously executed."""
@@ -1662,7 +1706,7 @@ class NotebookSession:
     def merge_cells(self, cell_ids: List[str]) -> Dict[str, Any]:
         """Merge multiple cells into the first one."""
         self._require_loaded()
-        self._refresh_from_contents_api()
+        self._refresh_live_order()
         ctrl = KernelController(self)
         result = _repro.merge_cells(ctrl, cell_ids=cell_ids)
         ctrl.flush()
@@ -1680,7 +1724,7 @@ class NotebookSession:
     def move_cell(self, cell_id: str, after_cell_id: str) -> Dict[str, Any]:
         """Move a cell to after another cell in the notebook."""
         self._require_loaded()
-        self._refresh_from_contents_api()
+        self._refresh_live_order()
         ctrl = KernelController(self)
         result = _repro.move_cell(ctrl, cell_id=cell_id, after_cell_id=after_cell_id)
         ctrl.flush()
@@ -1699,7 +1743,7 @@ class NotebookSession:
     ) -> Dict[str, Any]:
         """Insert a new code/markdown cell after another cell."""
         self._require_loaded()
-        self._refresh_from_contents_api()
+        self._refresh_live_order()
         ctrl = KernelController(self)
         result = _repro.insert_cell(
             ctrl, after_cell_id=after_cell_id, source=source, cell_type=cell_type
@@ -1715,7 +1759,7 @@ class NotebookSession:
     def delete_cell(self, cell_id: str) -> Dict[str, Any]:
         """Remove a cell from the notebook."""
         self._require_loaded()
-        self._refresh_from_contents_api()
+        self._refresh_live_order()
         ctrl = KernelController(self)
         result = _repro.delete_cell(ctrl, cell_id=cell_id)
         ctrl.flush()

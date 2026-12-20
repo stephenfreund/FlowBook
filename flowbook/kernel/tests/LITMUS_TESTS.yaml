@@ -1327,10 +1327,10 @@ tests:
     expect:
       status:
         a: clean
-        b: clean
+        b: stale  # MOVE = DELETE + INSERT (AUDIT-1): the moved cell is re-inserted stale
         c: stale
         d: clean
-      newly_stale: ["c"]
+      newly_stale: ["b", "c"]
 
   # -------------------------------------------------------------------------
   # MOVE: Move reader backward before writer - marks reader stale (EXPLICIT)
@@ -1372,7 +1372,7 @@ tests:
   # MOVE: Move independent cell - no effect (EXPLICIT)
   # -------------------------------------------------------------------------
   - name: "move_independent_cell_explicit"
-    description: "Moving a cell with no dependencies has no staleness effect"
+    description: "Moving a cell with no dependencies makes only the moved cell stale (delete + insert)"
     cell_order: ["a", "b", "c"]
     operations:
       - type: RUN
@@ -1399,10 +1399,10 @@ tests:
     expect:
       status:
         a: clean
-        b: clean
+        b: stale  # MOVE = DELETE + INSERT (AUDIT-1): the moved cell is re-inserted stale
         c: clean
       cell_order: ["a", "c", "b"]
-      newly_stale: []
+      newly_stale: ["b"]
 
 # =============================================================================
 # MOVE OPERATIONS - CODE FORM
@@ -1448,10 +1448,10 @@ tests:
     expect:
       status:
         a: clean
-        b: clean
+        b: stale  # MOVE = DELETE + INSERT (AUDIT-1): the moved cell is re-inserted stale
         c: stale
         d: clean
-      newly_stale: ["c"]
+      newly_stale: ["b", "c"]
 
   # -------------------------------------------------------------------------
   # MOVE: Move reader backward before writer - marks reader stale (CODE)
@@ -1522,10 +1522,10 @@ tests:
     expect:
       status:
         a: clean
-        b: clean
+        b: stale  # MOVE = DELETE + INSERT (AUDIT-1): the moved cell is re-inserted stale
         c: clean
       cell_order: ["a", "c", "b"]
-      newly_stale: []
+      newly_stale: ["b"]
 
   # -------------------------------------------------------------------------
   # RUN: Multiple writers and reader - complex execution order (CODE)

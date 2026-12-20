@@ -31,9 +31,9 @@ class TestPrimer:
         prompt = build_system_prompt()
         # All four predicate names should appear via the primer.
         assert "NoReadAndWrite" in prompt
-        assert "WriteBeforeRead" in prompt
-        assert "NoReadBeforeWrite" in prompt
-        assert "NoWriteAfterRead" in prompt
+        assert "WriteAboveRead" in prompt
+        assert "NoReadAboveWrite" in prompt
+        assert "NoWriteBelowRead" in prompt
 
     def test_system_prompt_lists_all_six_tools(self):
         prompt = build_system_prompt()

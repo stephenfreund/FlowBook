@@ -22,7 +22,9 @@ And additional per-cell metadata:
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, FrozenSet, List, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, TYPE_CHECKING
+
+import pandas as pd
 
 from flowbook.kernel.loc_ids import StableIdMap
 from flowbook.kernel.models import CellStateSnapshot, CellStatus, Reason, ReasonType
@@ -80,6 +82,15 @@ class NotebookState:
     # whose fingerprint matches this baseline is treated as cosmetic (clears
     # CODE_CHANGED) rather than marking the cell stale.
     fingerprints: Dict[str, str] = field(default_factory=dict)  # cell_id -> AST fingerprint
+    # Columns of each DataFrame a cell bound (rebound) when it last ran:
+    # cell_id -> var -> (stable id of the frame, column labels). A Var(x) write
+    # produces exactly these columns; WriteAboveRead uses it for column reads
+    # (AUDIT-2). The id says which frame x held then: x may hold another now.
+    frame_columns: Dict[str, Dict[str, Tuple[Optional[int], FrozenSet[str]]]] = field(default_factory=dict)
+
+    def frame_bound(self, cell_id: str, var: str) -> Optional[int]:
+        """Stable id of the DataFrame ``var`` held when ``cell_id`` bound it, or None."""
+        return self.frame_columns.get(cell_id, {}).get(var, (None, None))[0]
 
     # =========================================================================
     # Status Access
@@ -266,6 +277,22 @@ class NotebookState:
         else:
             self.writes[cell_id] = tracking_wlocs
 
+        # Columns of the frames this cell bound (see frame_columns).
+        cols: Dict[str, Tuple[Optional[int], FrozenSet[str]]] = {}
+        if namespace is not None:
+            for var in (tracking.writes or set()):
+                try:
+                    val = namespace.get(var) if hasattr(namespace, "get") else None
+                except Exception:
+                    val = None
+                if isinstance(val, pd.DataFrame):
+                    try:
+                        loc_id = stable_map.get_stable(val) if stable_map is not None else None
+                        cols[var] = (loc_id, frozenset(str(c) for c in val.columns))
+                    except Exception:
+                        pass
+        self.frame_columns[cell_id] = cols
+
         # Additional per-cell metadata (not in TrackingData)
         if execution_seq is not None:
             self.execution_seq[cell_id] = execution_seq
@@ -291,7 +318,15 @@ class NotebookState:
             cell_id=cell_id,
             reads=self.reads.get(cell_id),
             writes=self.writes.get(cell_id),
-            status=self.status.get(cell_id),
+            # A copy: check() mutates the live CellStatus in place
+            # (clear_pre_execution_reasons, add_reason), so storing the object
+            # itself would make rollback restore the post-check status (AUDIT-9).
+            status=(None if cell_id not in self.status else CellStatus(
+                is_clean=self.status[cell_id].is_clean,
+                reasons=set(self.status[cell_id].reasons),
+            )),
+            fingerprint=self.fingerprints.get(cell_id),
+            frame_columns=self.frame_columns.get(cell_id),
             tracking_data=self.tracking_data.get(cell_id),
             execution_seq=self.execution_seq.get(cell_id),
             structural_reads_values=self.structural_reads_values.get(cell_id),
@@ -325,6 +360,16 @@ class NotebookState:
             self.status.pop(cell_id, None)
         else:
             self.status[cell_id] = snapshot.status
+
+        if snapshot.frame_columns is None:
+            self.frame_columns.pop(cell_id, None)
+        else:
+            self.frame_columns[cell_id] = snapshot.frame_columns
+
+        if snapshot.fingerprint is None:
+            self.fingerprints.pop(cell_id, None)
+        else:
+            self.fingerprints[cell_id] = snapshot.fingerprint
 
         if snapshot.tracking_data is None:
             self.tracking_data.pop(cell_id, None)
@@ -518,6 +563,7 @@ class NotebookState:
         self.structural_reads_values.pop(deleted_cell, None)
         self.typed_changes.pop(deleted_cell, None)
         self.fingerprints.pop(deleted_cell, None)
+        self.frame_columns.pop(deleted_cell, None)
         if deleted_cell in self.cell_order:
             self.cell_order.remove(deleted_cell)
 
@@ -589,6 +635,7 @@ class NotebookState:
         self.structural_reads_values.clear()
         self.typed_changes.clear()
         self.fingerprints.clear()
+        self.frame_columns.clear()
 
     # =========================================================================
     # Debug/Inspection

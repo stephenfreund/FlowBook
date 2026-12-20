@@ -162,7 +162,30 @@ export class StalenessManager {
   }
 
   /**
-   * Listen for kernel restart to clear staleness
+   * After a kernel restart the kernel has run nothing: every code cell is
+   * stale until the kernel's sync reply (sent on reconnect) says otherwise.
+   * Clearing the set instead showed the whole notebook as clean (AUDIT-F4).
+   */
+  private _markAllUnknown(): void {
+    const previous = new Set(this._staleCells);
+    const ids = new Set(this._staleCells);
+    const widgets = this._notebook.content?.widgets ?? [];
+    for (const w of widgets) {
+      if (w.model.type === 'code') {
+        ids.add(w.model.id);
+      }
+    }
+    this._staleCells = ids;
+    this._stalenessReasons.clear();
+    for (const id of ids) {
+      this._stalenessReasons.set(id, [{ type: 'never_executed' }]);
+    }
+    const added = [...ids].filter(id => !previous.has(id));
+    this._stalenessChanged.emit({ added, removed: [], current: [...ids] });
+  }
+
+  /**
+   * Listen for kernel restart: every cell becomes stale until resynced
    */
   private _setupKernelRestartListener(): void {
     this._notebook.sessionContext.statusChanged.connect(
@@ -176,7 +199,7 @@ export class StalenessManager {
       return;
     }
     if (status === 'restarting' || status === 'autorestarting') {
-      this.clear();
+      this._markAllUnknown();
     }
   }
 

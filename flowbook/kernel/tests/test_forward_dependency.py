@@ -285,7 +285,7 @@ class TestForwardDependencyColumnLevel:
             namespace=post_c,
             tracking=make_tracking(
                 reads={"df"},
-                writes={"df"},
+                writes=set(),  # a column assignment does not rebind df (real kernel: Col(df,c) only)
                 column_writes={"df": {"qty"}},
             ),
         )
@@ -868,8 +868,10 @@ class TestForwardDependencyStaleness:
             tracking=make_tracking(reads=set(), writes={"x"}),
         )
 
-        # No backward violation because B is stale (BackConflict only checks fresh)
-        assert not _has_backward_error(result_d2)
+        # NoWriteBelowRead checks every earlier executed cell, stale ones
+        # included (supplement Def. 2.2; AUDIT-12): the stale reader still
+        # holds its recorded read, so overwriting it is a violation.
+        assert _has_backward_error(result_d2)
 
     def test_out_of_order_execution_staleness_chain(self):
         """
@@ -1008,8 +1010,10 @@ class TestForwardDependencyStaleness:
             tracking=make_tracking(reads=set(), writes={"x"}),
         )
 
-        # No backward violation — C is stale so BackConflict skips it (Def 1.8.2)
-        assert not _has_backward_error(result_d2)
+        # NoWriteBelowRead checks every earlier executed cell, stale ones
+        # included (supplement Def. 2.2; AUDIT-12): the stale reader still
+        # holds its recorded read, so overwriting it is a violation.
+        assert _has_backward_error(result_d2)
 
     def test_staleness_when_later_cell_re_executes(self):
         """
@@ -1055,8 +1059,10 @@ class TestForwardDependencyStaleness:
             tracking=make_tracking(reads=set(), writes={"x"}),
         )
 
-        # No backward violation — B is stale so BackConflict skips it
-        assert not _has_backward_error(result_c2)
+        # NoWriteBelowRead checks every earlier executed cell, stale ones
+        # included (supplement Def. 2.2; AUDIT-12): the stale reader still
+        # holds its recorded read, so overwriting it is a violation.
+        assert _has_backward_error(result_c2)
 
     def test_no_additional_staleness_when_forward_dep_value_unchanged(self):
         """
@@ -1100,10 +1106,12 @@ class TestForwardDependencyStaleness:
             tracking=make_tracking(reads=set(), writes={"x"}),
         )
 
-        # No backward violation (B is stale, skipped by BackConflict)
-        assert not _has_backward_error(result_c2)
+        # NoWriteBelowRead checks every earlier executed cell, stale ones
+        # included (supplement Def. 2.2; AUDIT-12): the stale reader still
+        # holds its recorded read, so overwriting it is a violation.
+        assert _has_backward_error(result_c2)
         # B is still stale (from contamination), but C's re-execution didn't add staleness
-        assert "b" in result_c2.stale_cells  # B was already stale
+        assert "b" in self.sdc.get_stale_cells()  # B was already stale
 
     def test_mixed_forward_backward_staleness(self):
         """
@@ -1264,8 +1272,10 @@ class TestForwardDependencyColumnStaleness:
             ),
         )
 
-        # No backward violation — B is stale so BackConflict skips it
-        assert not _has_backward_error(result_c2)
+        # NoWriteBelowRead checks every earlier executed cell, stale ones
+        # included (supplement Def. 2.2; AUDIT-12): the stale reader still
+        # holds its recorded read, so overwriting it is a violation.
+        assert _has_backward_error(result_c2)
 
     def test_no_column_staleness_different_columns(self):
         """

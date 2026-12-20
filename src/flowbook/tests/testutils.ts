@@ -209,6 +209,17 @@ export class FakeKernel {
   get lastComm(): FakeComm {
     return this.comms[this.comms.length - 1];
   }
+
+  /** execute_requests sent directly by the hook (empty-cell runs). */
+  readonly executes: Array<{ code: string; metadata: unknown }> = [];
+
+  requestExecute(
+    content: { code: string },
+    _disposeOnDone?: boolean,
+    metadata?: unknown
+  ): void {
+    this.executes.push({ code: content.code, metadata });
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -104,11 +104,9 @@ def test_convert_dataframe():
     print("✓ DataFrame conversion test passed")
 
 
-def test_checkpoint_with_conversion():
-    """Test that Checkpoints applies object dtype conversion."""
+def test_checkpoint_does_not_convert_object_dtypes():
+    """Checkpoints keep object columns as object (conversion is off: AUDIT-16/17)."""
     checkpoints = MemoryCheckpoints()
-
-    # Create test data with object dtypes
     user_ns = {
         "df": pd.DataFrame({
             "ints": pd.Series([1, 2, 3], dtype=object),
@@ -116,48 +114,25 @@ def test_checkpoint_with_conversion():
         }),
         "series": pd.Series([10, 20, 30], dtype=object),
     }
-
-    # Save checkpoint
-    saved, removed = checkpoints.save("test", user_ns)
-
-    # Retrieve checkpoint
+    checkpoints.save("test", user_ns)
     checkpoint = checkpoints.get("test")
-
-    # Check that conversions were applied
-    assert checkpoint.user_ns["df"]["ints"].dtype == pd.Int64Dtype()
-    assert checkpoint.user_ns["df"]["floats"].dtype == np.float64
-    assert checkpoint.user_ns["series"].dtype == pd.Int64Dtype()
-
-    print("✓ Checkpoint conversion test passed")
+    assert checkpoint.user_ns["df"]["ints"].dtype == object
+    assert checkpoint.user_ns["df"]["floats"].dtype == object
+    assert checkpoint.user_ns["series"].dtype == object
 
 
-def test_in_place_modification():
-    """Test that conversion modifies DataFrame columns in-place."""
+def test_checkpoint_never_modifies_the_live_frame():
+    """Taking a checkpoint must not change the user's DataFrame (AUDIT-16)."""
     checkpoints = MemoryCheckpoints()
-
-    # Create test data with object dtypes
     df_original = pd.DataFrame({
         "ints": pd.Series([1, 2, 3], dtype=object),
         "strings": pd.Series(["a", "b", "c"], dtype=object),
     })
-
+    before = df_original.dtypes.copy()
     user_ns = {"df": df_original}
-
-    # Store the original DataFrame ID
-    original_df_id = id(user_ns["df"])
-
-    # Save checkpoint (this modifies the DataFrame columns in-place)
-    saved, removed = checkpoints.save("test", user_ns)
-
-    # Check that the DataFrame in user_ns has been converted
-    assert user_ns["df"]["ints"].dtype == pd.Int64Dtype()
-    assert user_ns["df"]["strings"].dtype == pd.StringDtype()
-
-    # The DataFrame object itself is modified in-place (same ID)
-    # Columns are converted on the original DataFrame
-    assert id(user_ns["df"]) == original_df_id
-
-    print("✓ In-place modification test passed")
+    checkpoints.save("test", user_ns)
+    assert user_ns["df"] is df_original
+    assert (user_ns["df"].dtypes == before).all()
 
 
 def test_convert_decimal():

@@ -32,8 +32,8 @@ class TestExtensionDtypeDeepCopy:
         # Should be converted to StringDtype
         assert pd.api.types.is_string_dtype(cp.user_ns['df']['country'].dtype)
 
-    def test_int64_dtype_conversion(self):
-        """Test converting object integers to Int64 during deepcopy."""
+    def test_int64_dtype_preserved(self):
+        """Object integers keep object dtype in the checkpoint copy."""
         checkpoints = MemoryCheckpoints()
 
         # Object dtype with integers (no None, which would make it float)
@@ -44,8 +44,9 @@ class TestExtensionDtypeDeepCopy:
         checkpoints.save('v1', user_ns)
         cp = checkpoints.get('v1')
 
-        # Should be converted to Int64
-        assert pd.api.types.is_integer_dtype(cp.user_ns['df']['numbers'].dtype)
+        # Object dtype is preserved: conversion is off (AUDIT-16/17)
+        assert cp.user_ns['df']['numbers'].dtype == object
+        assert df['numbers'].dtype == object
 
     def test_datetime_dtype_conversion(self):
         """Test converting object timestamps to datetime64 during deepcopy."""

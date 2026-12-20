@@ -339,6 +339,28 @@ class TestSHAPEdgeCases:
         # Feature names list should be a copy (mutable)
         assert copy.feature_names is not shap_values.feature_names
 
+    def test_changes_to_the_original_are_seen(self):
+        """Reassigning or editing what an explanation holds must not change its checkpoint."""
+        from flowbook.kernel_support.diff import Diff
+
+        def names(e):
+            e.feature_names = ['p', 'q']
+
+        def name(e):
+            e.feature_names[0] = 'p'
+
+        def values(e):
+            e.values = np.zeros((3, 2))
+
+        for change in (names, name, values):
+            exp = shap.Explanation(values=np.ones((3, 2)), base_values=np.zeros(3),
+                                   data=np.ones((3, 2)), feature_names=['a', 'b'])
+            copied = flowbook_deepcopy(exp)
+            assert Diff().diff({'e': exp}, {'e': copied}) == {}
+            change(exp)
+            assert copied.feature_names == ['a', 'b'] and copied.values.sum() == 6
+            assert Diff().diff({'e': exp}, {'e': copied}) != {}, change.__name__
+
     def test_explanation_with_data(self, tree_model):
         """Should handle explanations with data attribute."""
         model, X = tree_model

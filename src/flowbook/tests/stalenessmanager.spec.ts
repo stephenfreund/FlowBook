@@ -75,17 +75,19 @@ describe('updateFromMetadata', () => {
 });
 
 describe('kernel restart', () => {
-  it('clears staleness on restarting and autorestarting statuses', () => {
-    const { panel, manager, events } = makeManager();
+  it('marks every cell stale (never executed) on restarting and autorestarting (AUDIT-F4)', () => {
+    const { panel, manager } = makeManager();
+    panel.addCell('a');
+    panel.addCell('b');
     manager.updateFromMetadata(meta(['a']));
 
     panel.sessionContext.setStatus('restarting');
-    expect(manager.staleCells.size).toBe(0);
-    expect(events[1]).toEqual({ added: [], removed: ['a'], current: [] });
+    expect([...manager.staleCells].sort()).toEqual(['a', 'b']);
+    expect(manager.getReasons('b')).toEqual([{ type: 'never_executed' }]);
 
-    manager.updateFromMetadata(meta(['b']));
+    manager.updateFromMetadata(meta([]));
     panel.sessionContext.setStatus('autorestarting');
-    expect(manager.staleCells.size).toBe(0);
+    expect([...manager.staleCells].sort()).toEqual(['a', 'b']);
     manager.dispose();
   });
 });

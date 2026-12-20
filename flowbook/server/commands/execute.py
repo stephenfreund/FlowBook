@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from flowbook.server.base import NotebookCommand, ProcessingResult
 from flowbook.server.kernel_helper import KernelHelper, extract_flowbook_metadata
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.util.metadata_extractor import extract_and_set_metadata
 from flowbook.util.output import error, log, timer
 
@@ -69,7 +69,7 @@ class ExecuteCommand(NotebookCommand):
     async def process(
         self,
         notebook_content: Dict[str, Any],
-        kernel_client: Optional[FlowbookKernelClient] = None,
+        kernel_client: Optional[ServerKernelClient] = None,
         selected_cell_ids: Optional[List[str]] = None,
         **kwargs,
     ) -> ProcessingResult:
@@ -78,7 +78,7 @@ class ExecuteCommand(NotebookCommand):
 
         Args:
             notebook_content: Notebook JSON
-            kernel_client: FlowbookKernelClient instance (or FlowbookKernelClient)
+            kernel_client: ServerKernelClient (or flowbook.kernel FlowbookKernelClient)
             selected_cell_ids: Optional list of cell IDs to execute
             config: Optional configuration
             **kwargs: Additional arguments

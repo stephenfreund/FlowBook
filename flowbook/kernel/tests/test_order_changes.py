@@ -182,7 +182,9 @@ class TestMoveForwardTransition:
         result = self.helper.sdc.set_cell_order(["a", "c", "d", "b"])
 
         assert "c" in result.newly_stale
-        assert "b" not in result.newly_stale  # B's write is still valid
+        # MOVE = DELETE + INSERT (AUDIT-1, decision D-E): the moved cell is
+        # re-inserted STALE even though its write is still valid.
+        assert "b" in result.newly_stale
 
     def test_move_forward_moved_cell_gains_input(self):
         """Test that move logic correctly identifies "gains input" scenario.
@@ -355,7 +357,10 @@ class TestMoveEdgeCases:
         # Move B before A
         result = self.helper.sdc.set_cell_order(["b", "a", "c", "d"])
 
-        assert result.newly_stale == []
+        # MOVE = DELETE + INSERT (AUDIT-1, D-E): exactly the moved cell is
+        # stale; with no overlap nothing else is.
+        assert result.newly_stale == [m.cell_id for m in result.delta.moved]
+        assert len(result.newly_stale) == 1
 
 
 class TestOrderChangeResult:

@@ -111,7 +111,7 @@ describe('comm lifecycle', () => {
     hook.dispose();
   });
 
-  it('closes the superseded comm when switching to another panel (F2) and keeps late messages bound to the OWNING panel (F1)', () => {
+  it('keeps one comm per panel across tab switches (AUDIT-F2) and binds messages to the OWNING panel (F1)', () => {
     const { tracker, highlighter, hook } = makeHook();
     const panelA = new FakePanel('a.ipynb');
     const cellA = panelA.addCell('cell-a');
@@ -123,12 +123,12 @@ describe('comm lifecycle', () => {
 
     tracker.setCurrent(panelB);
 
-    // F2: A's comm was closed when B's kernel took over.
-    expect(commA.closed).toBe(true);
+    // AUDIT-F2: A keeps its own comm when B is focused; B gets its own.
+    expect(commA.closed).toBe(false);
     expect((panelB.kernel as FakeKernel).comms).toHaveLength(1);
 
-    // F1: a message still delivered through A's handler (in flight when
-    // the user switched tabs) is applied to A's cell, not B's.
+    // F1: a message delivered through A's comm while B is focused is
+    // applied to A's cell, not B's.
     commA.deliver(metadataFor('cell-a'));
 
     expect(cellA.model.getMetadata('flowbook')).toBeDefined();
@@ -190,7 +190,8 @@ describe('pending-command buffering', () => {
     panel.sessionContext.setStatus('idle');
     const newComm = kernel.comms[1];
     expect(newComm).toBeDefined();
-    expect(newComm.sent).toEqual([{ type: 'sync' }]);
+    // The buffered command first, then the reconnect resync (AUDIT-F4)
+    expect(newComm.sent).toEqual([{ type: 'sync' }, { type: 'sync' }]);
     hook.dispose();
   });
 
@@ -214,7 +215,7 @@ describe('pending-command buffering', () => {
 });
 
 describe('reconnection guards', () => {
-  it('a background panel kernel change does not steal the comm', () => {
+  it('a background panel kernel change reconnects that panel only (AUDIT-F2)', () => {
     const { tracker, hook } = makeHook();
     const panelA = new FakePanel('a.ipynb');
     const panelB = new FakePanel('b.ipynb');
@@ -223,11 +224,12 @@ describe('reconnection guards', () => {
     tracker.setCurrent(panelB);
     const commB = (panelB.kernel as FakeKernel).comms[0];
 
-    // A (now background) swaps its kernel — must not affect B's comm.
+    // A (now background) swaps its kernel — A's comm follows it, and B's
+    // comm is unaffected.
     const newKernelA = new FakeKernel();
     panelA.sessionContext.setKernel(newKernelA);
 
-    expect(newKernelA.comms).toHaveLength(0);
+    expect(newKernelA.comms).toHaveLength(1);
     expect(commB.closed).toBe(false);
     hook.dispose();
   });

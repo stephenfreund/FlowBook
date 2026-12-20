@@ -9,7 +9,7 @@ from queue import Empty
 from typing import Any, Callable, Dict, Optional
 
 import time
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.util.output import log
 
 
@@ -69,7 +69,7 @@ class KernelHelper:
 
     @staticmethod
     def inject_csv_downsampling(
-        kernel_client: FlowbookKernelClient,
+        kernel_client: ServerKernelClient,
         proportion: float,
     ) -> Dict[str, Any]:
         """
@@ -137,7 +137,7 @@ class KernelHelper:
 
     @staticmethod
     def execute_code(
-        kernel_client: FlowbookKernelClient,
+        kernel_client: ServerKernelClient,
         code: str,
         timeout: float = 30.0,
         *,

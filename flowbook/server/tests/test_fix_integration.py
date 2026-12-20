@@ -204,7 +204,7 @@ class TestUnrecoverableMutationInplace:
         assert "df = df.drop" in new_source
 
 
-class TestNoWriteAfterReadDiagnostic:
+class TestNoWriteBelowReadDiagnostic:
     """Inspection cell sitting above mutation → mark_diagnostic."""
 
     def test_full_flow(self, monkeypatch):

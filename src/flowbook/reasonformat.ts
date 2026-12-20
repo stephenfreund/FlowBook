@@ -128,7 +128,7 @@ function buildReasonView(
       return { type: 'writer_conflict', message: 'Write conflict detected' };
 
     case 'no_read_before_write':
-      // NoReadBeforeWrite failed — reads from a later cell (forward
+      // NoReadAboveWrite failed — reads from a later cell (forward
       // contamination).
       if (loc && ref) {
         return {
@@ -187,8 +187,22 @@ function buildReasonView(
           : 'Reads a value from a stale cell; re-run it first'
       };
 
+    case 'execution_error':
+      return {
+        type: 'unknown',
+        message: 'Last run raised an error; state was rolled back'
+      };
+
+    case 'accepted_violation':
+      return {
+        type: 'unknown',
+        message: loc
+          ? `Violation on \`${loc}\` was accepted; re-run after fixing it`
+          : 'A violation was accepted; this cell is not rerun consistent'
+      };
+
     case 'no_write_after_read':
-      // NoWriteAfterRead failed — wrote a location read by an earlier cell
+      // NoWriteBelowRead failed — wrote a location read by an earlier cell
       // (backward mutation).
       if (loc && ref) {
         return {

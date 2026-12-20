@@ -216,8 +216,23 @@ class DtypeChanged(Change):
         return f"DtypeChanged({self.variable}['{self.column}']: {self.old_dtype} -> {self.new_dtype})"
 
 
+class FrameMetadataChanged(Change):
+    """
+    DataFrame column-axis metadata changed: ``df.columns.name`` or ``df.attrs``.
+
+    These don't change any cell value but do change printed or serialized
+    output, so they are a write of the frame's column set (Cols(df)) (AUDIT-13).
+    """
+
+    what: str = ""
+
+    def __repr__(self) -> str:
+        return f"FrameMetadataChanged({self.variable}.{self.what})"
+
+
 # Type alias for any change
 AnyChange = Union[
+    FrameMetadataChanged,
     ValueChanged,
     ColumnAdded,
     ColumnModified,

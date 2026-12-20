@@ -19,9 +19,21 @@ Performance optimization (always-on pattern):
 - Lazy registration eliminates namespace walking at start/stop
 """
 
+import ast
+import inspect
+import keyword
+import re
+import gc
+import sys
+import textwrap
 import threading
 import types
+from contextlib import contextmanager
+import numpy as np
 import pandas as pd
+# pandas' own class, taken before a notebook can load cudf.pandas: afterwards the same
+# import returns a proxy class, which has no __finalize__
+from pandas.core.generic import NDFrame
 from pandas._libs import lib
 from typing import Dict, Set, Iterable, Tuple, Optional, Generator, Any
 from collections import defaultdict
@@ -100,6 +112,22 @@ def _key_label_strings(key) -> list:
 # cudf.pandas proxy DataFrame patches in cudf_compat, so both record the same
 # reads, writes, dtype changes, deletions and provenance.
 
+def _names_columns(key, df) -> bool:
+    """Is ``key`` a list of column labels (as opposed to a row mask, a slice or a callable)?
+
+    A frame selected that way has exactly the listed columns, whatever other
+    columns the source has.
+    """
+    if not isinstance(key, (list, pd.Index, np.ndarray)) or isinstance(key, pd.MultiIndex):
+        return False
+    if any(isinstance(label, (bool, np.bool_)) for label in key):
+        return False
+    try:
+        return all(label in df.columns for label in key)
+    except TypeError:
+        return False
+
+
 def _record_df_getitem(tracker: "ColumnAccessTracker", df, key) -> None:
     """Record the column reads of ``df[key]``."""
     str_keys = _key_label_strings(key)
@@ -169,8 +197,12 @@ ALL_COL_READ_METHODS = (
     'diff', 'shift', 'cumsum', 'cumprod', 'cummax', 'cummin',
     'isna', 'isnull', 'notna', 'notnull', 'count', 'mode',
     'all', 'any', 'prod', 'astype', 'clip',
-    # Expression / iteration readers
-    'query', 'eval', 'iterrows', 'itertuples',
+    # Iteration readers
+    'iterrows', 'itertuples',
+    # Row selection through pandas' own .loc
+    'truncate',
+    # Results pandas does not link to their source
+    'stack',
     # Numpy conversion (np.asarray(df), np.array(df), matplotlib, sklearn)
     '__array__',
     # Binary arithmetic (df * 2, df + other, ...)
@@ -182,7 +214,18 @@ ALL_COL_READ_METHODS = (
     '__eq__', '__ne__', '__lt__', '__le__', '__gt__', '__ge__',
     # Unary
     '__neg__', '__pos__', '__abs__', '__invert__',
+    # Display and serialization read every column and reveal the column set
+    # (T2): print/display, to_* writers, info, item iteration
+    '__repr__', '_repr_html_', '_repr_latex_', 'to_string', 'to_html',
+    'to_markdown', 'to_latex', 'to_csv', 'to_json', 'to_parquet', 'to_pickle',
+    'to_excel', 'to_feather', 'to_hdf', 'to_sql', 'to_xml', 'to_orc', 'to_stata',
+    'info', 'items', 'equals', 'compare', 'dot', 'memory_usage', 'value_counts',
 )
+
+# Methods handled by dedicated wrappers that would otherwise be in
+# ALL_COL_READ_METHODS: eval/query record the names in the expression, and
+# apply(axis=1) records the row fields its function reads (T3).
+_EXPRESSION_METHODS = ('query', 'eval')
 
 # Primitive immutable types - lists/tuples containing only these cannot
 # contain DataFrames or Series, so we can skip iterating through them.
@@ -215,6 +258,121 @@ def _is_primitive_tuple(t: tuple) -> bool:
 
 # Thread-local storage for the active tracker
 _thread_local = threading.local()
+
+
+@contextmanager
+def _reads_suppressed(tracker: "ColumnAccessTracker", df):
+    """Do not record reads of ``df`` (writes still recorded) in the block."""
+    k = tracker.key(df)
+    tracker._suppressed_ids[k] = tracker._suppressed_ids.get(k, 0) + 1
+    try:
+        yield
+    finally:
+        n = tracker._suppressed_ids.get(k, 1) - 1
+        if n <= 0:
+            tracker._suppressed_ids.pop(k, None)
+        else:
+            tracker._suppressed_ids[k] = n
+
+
+_EXPR_KEYWORDS = frozenset(keyword.kwlist) | {"True", "False", "None"}
+
+
+def _expression_names(expr) -> Tuple[Set[str], Set[str]]:
+    """(names read, assignment targets) of a DataFrame.eval/query expression.
+
+    Backtick-quoted names are column labels; ``@x`` are Python locals and
+    quoted text is a literal, both skipped. A line ``t = ...`` assigns t.
+    """
+    if not isinstance(expr, str):
+        return set(), set()
+    reads: Set[str] = set()
+    targets: Set[str] = set()
+    for line in expr.splitlines():
+        m = re.match(r"\s*(`[^`]+`|[A-Za-z_]\w*)\s*=(?!=)(.*)$", line)
+        if m:
+            targets.add(m.group(1).strip("`"))
+            line = m.group(2)
+        line = re.sub(r"'[^']*'|\"[^\"]*\"", " ", line)
+        for quoted, name in re.findall(r"`([^`]+)`|(?<![\w.@])([A-Za-z_]\w*)", line):
+            if quoted:
+                reads.add(quoted)
+            elif name not in _EXPR_KEYWORDS:
+                reads.add(name)
+    return reads, targets
+
+
+def _apply_is_by_row(args, kwargs) -> bool:
+    axis = kwargs.get("axis", args[1] if len(args) > 1 else 0)
+    return axis in (1, "columns")
+
+
+def _row_function_columns(args, kwargs, df) -> Optional[list]:
+    """Columns a row-wise ``apply`` function reads, by static analysis.
+
+    Returns the labels when every use of the function's row parameter is
+    ``row['label']`` or ``row.label`` (label a column), else None: the caller
+    then records a read of every column (the row Series exposes all of them).
+    A row passed on to another function, iterated or reduced is "every column".
+    """
+    func = kwargs.get("func", args[0] if args else None)
+    code = getattr(func, "__code__", None)
+    if code is None or code.co_argcount < 1:
+        return None
+    param = code.co_varnames[0]
+    try:
+        src = textwrap.dedent(inspect.getsource(func))
+        tree = ast.parse(src)
+    except Exception:
+        return None
+    candidates = [
+        n for n in ast.walk(tree)
+        if isinstance(n, (ast.Lambda, ast.FunctionDef))
+        and n.lineno == 1 and n.args.args and n.args.args[0].arg == param
+        and (isinstance(n, ast.Lambda) or n.name == code.co_name)
+    ]
+    if not candidates:
+        return None
+    labels = {str(c) for c in df.columns}
+    cols: Set[str] = set()
+    for fn in candidates:
+        parents = {}
+        for node in ast.walk(fn):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        for node in ast.walk(fn):
+            if not (isinstance(node, ast.Name) and node.id == param):
+                continue
+            if node is fn.args.args[0]:
+                continue
+            parent = parents.get(node)
+            if (isinstance(parent, ast.Subscript) and parent.value is node
+                    and isinstance(parent.slice, ast.Constant)
+                    and isinstance(parent.slice.value, str)):
+                cols.add(parent.slice.value)
+            elif (isinstance(parent, ast.Attribute) and parent.value is node
+                  and parent.attr in labels):
+                cols.add(parent.attr)
+            else:
+                return None
+    return sorted(cols)
+
+
+def _setitem_target(key, df, extract) -> Tuple[list, bool]:
+    """(columns, element-wise) for ``df.loc/iloc[key] = v``.
+
+    Element-wise means the row part selects less than every row: the update
+    keeps the other rows' values, so it reads the column as well as writing it
+    (AUDIT-4, decision D-B).
+    """
+    if isinstance(key, tuple) and len(key) >= 2:
+        rows = key[0]
+        cols = extract(key, df)
+    else:
+        rows = key
+        cols = [str(c) for c in df.columns]
+    full = isinstance(rows, slice) and rows == slice(None)
+    return [str(c) for c in cols], not full
 
 
 class ColumnAccessTracker:
@@ -264,6 +422,32 @@ class ColumnAccessTracker:
         self._index_mutations_by_id: Set[int] = set()
         self._dtype_changes_by_id: Dict[int, Set[str]] = defaultdict(set)
         self._column_deletions_by_id: Dict[int, Set[str]] = defaultdict(set)
+        # Frames whose column SET was read (whole-frame readers: print,
+        # reductions, to_*): Cols(d) reads (T2)
+        self._cols_reads_by_id: Set[int] = set()
+        # Frames whose column set this cell changed in place (rename of columns,
+        # ...): Cols(d) writes (CR-3)
+        self._cols_writes_by_id: Set[int] = set()
+        # Derived frame key -> [(source key, source column labels)]. Filled from
+        # NDFrame.__finalize__, which pandas calls on (almost) every result
+        # computed from another frame. A read of a derived frame is a read of
+        # its sources (T1).
+        self._derived: Dict[int, list] = {}
+        # Derived frames selected by a list of column labels (d[cols],
+        # d.loc[rows, cols], d.groupby(k)[cols].mean()): the list
+        # fixes their column set, so reading it is not a read of the source's.
+        self._columns_chosen: Set[int] = set()
+        # Derived frame key -> [(source key, source columns the result holds,
+        # does it depend on the source's column set)], as of the derivation:
+        # what the cell reads if the derived frame outlives it
+        self._contents: Dict[int, list] = {}
+        # Frame key -> columns read while they did not exist (created by a
+        # row-wise update, d.loc[rows, 'new'] = v)
+        self._absent_columns_by_id: Dict[int, Set[str]] = {}
+        # Frame key -> depth: reads of these frames are not recorded (pandas
+        # internals of attribute assignment, eval/query, row-wise apply),
+        # although writes still are
+        self._suppressed_ids: Dict[int, int] = {}
 
     def set_namespace_ref(self, namespace_ref: dict) -> None:
         """Set the namespace reference for lazy fallback walks."""
@@ -360,21 +544,176 @@ class ColumnAccessTracker:
         return self._keys.key(obj)
 
     def register_df(self, df: pd.DataFrame, path: str) -> None:
-        """Register a DataFrame with its namespace path."""
-        self._id_to_path[self.key(df)] = path
+        """Register a DataFrame with its namespace path.
 
-    def record_read(self, df_id: int, columns: Iterable[str]) -> None:
-        """Record column reads for a DataFrame by ID."""
+        The first path wins within a cell: after ``d = df`` the frame stays
+        registered as ``df``, so reads through the in-cell alias ``d`` are
+        reads of ``df`` (T1). (``d`` is written by the cell, so reads resolved
+        to it would be discarded.)
+        """
+        self._id_to_path.setdefault(self.key(df), path)
+
+    def is_tracked(self, df_id: int) -> bool:
+        """True if reads of this frame reach a namespace variable: registered,
+        or derived (transitively) from a registered frame."""
+        return df_id in self._id_to_path or df_id in self._derived
+
+    def record_derivation(self, result, sources) -> None:
+        """Record that ``result`` was computed from the frames in ``sources``."""
+        entries = []
+        for src in sources:
+            if isinstance(src, pd.DataFrame) and src is not result:
+                k = self.key(src)
+                if self.is_tracked(k):
+                    entries.append((k, frozenset(str(c) for c in src.columns)))
+        if entries:
+            rk = self.key(result)
+            if rk not in self._id_to_path:
+                self._derived.setdefault(rk, []).extend(entries)
+                held = {str(c) for c in result.columns}
+                for k, src_cols in entries:
+                    # A label no source has (a suffix, an aggregate) may come
+                    # from any column
+                    known = set().union(*(cols for _k, cols in entries))
+                    columns = src_cols if held - known else held & src_cols
+                    written = self._writes_by_id.get(k, ())
+                    own_set = bool(written) or k in self._cols_writes_by_id
+                    self._contents.setdefault(rk, []).append(
+                        (k, frozenset(columns).difference(written), not own_set))
+
+    def record_kept_frames(self) -> None:
+        """Called when the cell ends: a derived frame that is still alive
+        (``r = d[d.x > 1]``, also inside a container or object) holds the values
+        of its sources' columns, so computing it read them and, unless its
+        columns were chosen by label, the sources' column sets. A temporary
+        (``d[mask]['a'].mean()``) is gone by now and reads only what was used."""
         if ColumnAccessTracker._suspended:
             return
+        kept = self._kept_frames()
+        if kept and self._namespace_ref is not None:
+            bound = {self._keys.lookup(v) for v in list(dict.values(self._namespace_ref))
+                     if isinstance(v, pd.DataFrame)}
+            if not kept <= bound:
+                gc.collect()  # not bound to a variable: may be garbage in a cycle
+                kept = self._kept_frames()
+        for rk in kept:
+            self._read_contents(rk, None, set())
+
+    def _kept_frames(self) -> Set[int]:
+        return {k for k in self._contents if self._keys.is_alive(k)}
+
+    def _read_contents(self, rk: int, wanted: Optional[Set[str]], seen: set) -> None:
+        """Record what the derived frame ``rk`` took from its sources: all of
+        it, or only the columns ``wanted`` by a frame derived from it."""
+        if rk in seen or rk in self._columns_chosen:
+            return  # the selection by label has recorded its reads
+        seen.add(rk)
+        for src, columns, column_set in self._contents.get(rk, ()):
+            if wanted is not None and wanted <= columns:
+                columns = wanted
+            self._reads_by_id[src].update(columns)
+            if column_set:
+                self._cols_reads_by_id.add(src)
+            self._read_contents(src, set(columns), seen)
+
+    def record_read(self, df_id: int, columns: Iterable[str], _seen=None) -> None:
+        """Record column reads for a DataFrame by ID.
+
+        Reads of a derived frame are also reads of its sources: a column the
+        source has is read by name, any other column (a merge suffix, a
+        transposed label, an aggregate) reads every source column.
+        """
+        if ColumnAccessTracker._suspended or df_id in self._suppressed_ids:
+            return
+        written = self._writes_by_id[df_id]
+        # Only reads before writes count (and propagate to sources)
+        columns = [c for c in columns if c not in written]
         for col in columns:
-            # Only record as RBW if not already written
-            if col not in self._writes_by_id[df_id]:
-                self._reads_by_id[df_id].add(col)
-                # DEBUG: Uncomment to trace where column reads come from
-                # import traceback
-                # print(f"DEBUG: record_read df_id={df_id} col={col}")
-                # traceback.print_stack(limit=10)
+            self._reads_by_id[df_id].add(col)
+        sources = self._derived.get(df_id)
+        if sources and columns:
+            seen = _seen or set()
+            if df_id in seen:
+                return
+            seen.add(df_id)
+            for src_id, src_cols in sources:
+                mapped = set()
+                for col in columns:
+                    mapped |= {str(col)} if str(col) in src_cols else set(src_cols)
+                if mapped:
+                    self.record_read(src_id, mapped, seen)
+
+    def record_update_read(self, df, columns: Iterable[str]) -> None:
+        """The read part of updating some rows of ``columns``. A column the
+        update creates is read too (on a rerun, the rows not selected keep
+        their values), but as absent: no earlier cell has to define it."""
+        df_id = self.key(df)
+        existing = {str(c) for c in df.columns}
+        self.record_read(df_id, [c for c in columns if c in existing])
+        if ColumnAccessTracker._suspended or df_id in self._suppressed_ids:
+            return
+        new = {c for c in columns if c not in existing} - self._writes_by_id[df_id]
+        if new:
+            self._reads_by_id[df_id] |= new
+            self._absent_columns_by_id.setdefault(df_id, set()).update(new)
+
+    def resolve_absent_columns_to_paths(self) -> Dict[str, Set[str]]:
+        return {self._id_to_path[k]: set(v) for k, v in self._absent_columns_by_id.items() if k in self._id_to_path}
+
+    def wrote_columns(self, df) -> bool:
+        """Has this cell already written a column, or the column set, of ``df``?"""
+        k = self._keys.lookup(df)
+        if k is None:
+            return False
+        return bool(self._writes_by_id.get(k)) or k in self._cols_writes_by_id
+
+    def record_whole_read(self, df) -> None:
+        """A read of every column and of the column set (Cols(d)) of ``df``."""
+        if ColumnAccessTracker._suspended:
+            return
+        df_id = self.key(df)
+        if not self.is_tracked(df_id) or df_id in self._suppressed_ids:
+            return
+        self.record_read(df_id, [str(c) for c in df.columns])
+        # After this cell wrote columns of the frame (or of the frame it was
+        # derived from), its column set is the cell's own result, not an
+        # input (3.13); _mark_cols_read stops at such frames.
+        self._mark_cols_read(df_id, set())
+
+    def record_columns_chosen(self, result) -> None:
+        """``result`` was selected by a list of column labels."""
+        if not ColumnAccessTracker._suspended and isinstance(result, pd.DataFrame):
+            self._columns_chosen.add(self.key(result))
+
+    def record_cols_read(self, df) -> None:
+        """A read of the column set (Cols(d)) of ``df``."""
+        df_id = self.key(df)
+        if not ColumnAccessTracker._suspended and self.is_tracked(df_id) and df_id not in self._suppressed_ids:
+            self._mark_cols_read(df_id, set())
+
+    def _mark_cols_read(self, df_id: int, seen: set) -> None:
+        if df_id in seen:
+            return
+        seen.add(df_id)
+        if self._writes_by_id.get(df_id) or df_id in self._cols_writes_by_id:
+            return  # its column set is this cell's own result (3.13)
+        self._cols_reads_by_id.add(df_id)
+        if df_id in self._columns_chosen:
+            return
+        for src_id, _cols in self._derived.get(df_id, ()):
+            self._mark_cols_read(src_id, seen)
+
+    def record_cols_write(self, df_id: int) -> None:
+        """The column set of a frame changed in place (Cols(d) write)."""
+        if ColumnAccessTracker._suspended:
+            return
+        self._cols_writes_by_id.add(df_id)
+
+    def resolve_cols_reads_to_paths(self) -> Set[str]:
+        return {self._id_to_path[k] for k in self._cols_reads_by_id if k in self._id_to_path}
+
+    def resolve_cols_writes_to_paths(self) -> Set[str]:
+        return {self._id_to_path[k] for k in self._cols_writes_by_id if k in self._id_to_path}
 
     def record_write(self, df_id: int, columns: Iterable[str]) -> None:
         """Record column writes for a DataFrame by ID."""
@@ -501,6 +840,13 @@ class ColumnAccessTracker:
         self._index_mutations_by_id.clear()
         self._dtype_changes_by_id.clear()
         self._column_deletions_by_id.clear()
+        self._cols_reads_by_id.clear()
+        self._cols_writes_by_id.clear()
+        self._derived.clear()
+        self._columns_chosen.clear()
+        self._contents.clear()
+        self._absent_columns_by_id.clear()
+        self._suppressed_ids.clear()
 
         # Reset cudf tracking state (all cudf logic in cudf_compat)
         from flowbook.kernel_support import cudf_compat
@@ -525,7 +871,10 @@ class ColumnAccessTracker:
             tracker = ColumnAccessTracker._get_active_tracker()
             if tracker is not None:
                 _record_df_getitem(tracker, df, key)
-            return original_df_getitem(df, key)
+            result = original_df_getitem(df, key)
+            if tracker is not None and _names_columns(key, df):
+                tracker.record_columns_chosen(result)
+            return result
 
         pd.DataFrame.__getitem__ = tracked_df_getitem
 
@@ -653,15 +1002,14 @@ class ColumnAccessTracker:
             original_loc_getitem = self._original_methods['_LocIndexer.__getitem__']
 
             def tracked_loc_getitem(loc_indexer, key):
+                _record_indexer_getitem(loc_indexer, key, positional=False)
                 tracker = ColumnAccessTracker._get_active_tracker()
-                if tracker is not None:
-                    # Extract DataFrame from the indexer
-                    df = loc_indexer.obj
-                    if isinstance(df, pd.DataFrame):
-                        columns = _extract_columns_from_loc_key(key, df)
-                        if columns:
-                            tracker.record_read(tracker.key(df), columns)
-                return original_loc_getitem(loc_indexer, key)
+                result = original_loc_getitem(loc_indexer, key)
+                if (tracker is not None and isinstance(key, tuple) and len(key) == 2
+                        and isinstance(loc_indexer.obj, pd.DataFrame)
+                        and _names_columns(key[1], loc_indexer.obj)):
+                    tracker.record_columns_chosen(result)
+                return result
 
             _LocIndexer.__getitem__ = tracked_loc_getitem
         except (ImportError, AttributeError):
@@ -679,8 +1027,15 @@ class ColumnAccessTracker:
                 if tracker is not None:
                     df = loc_indexer.obj
                     if isinstance(df, pd.DataFrame):
-                        columns = _extract_columns_from_loc_key(key, df)
+                        columns, elementwise = _setitem_target(key, df, _extract_columns_from_loc_key)
+                        labels = _assigned_labels(key)
+                        if labels is not None:
+                            columns = labels
+                        elif _indexer_reads(key, df, positional=False)[1]:
+                            tracker.record_cols_read(df)
                         if columns:
+                            if elementwise:
+                                tracker.record_update_read(df, columns)
                             tracker.record_write(tracker.key(df), columns)
                         if tracker._cell_id is not None:
                             pre_len = len(df)
@@ -704,13 +1059,7 @@ class ColumnAccessTracker:
             original_iloc_getitem = self._original_methods['_iLocIndexer.__getitem__']
 
             def tracked_iloc_getitem(iloc_indexer, key):
-                tracker = ColumnAccessTracker._get_active_tracker()
-                if tracker is not None:
-                    df = iloc_indexer.obj
-                    if isinstance(df, pd.DataFrame):
-                        columns = _extract_columns_from_iloc_key(key, df)
-                        if columns:
-                            tracker.record_read(tracker.key(df), columns)
+                _record_indexer_getitem(iloc_indexer, key, positional=True)
                 return original_iloc_getitem(iloc_indexer, key)
 
             _iLocIndexer.__getitem__ = tracked_iloc_getitem
@@ -728,8 +1077,11 @@ class ColumnAccessTracker:
                 if tracker is not None:
                     df = iloc_indexer.obj
                     if isinstance(df, pd.DataFrame):
-                        columns = _extract_columns_from_iloc_key(key, df)
+                        columns, elementwise = _setitem_target(key, df, _extract_columns_from_iloc_key)
+                        tracker.record_cols_read(df)
                         if columns:
+                            if elementwise:
+                                tracker.record_read(tracker.key(df), columns)
                             tracker.record_write(tracker.key(df), columns)
                     del df  # pandas 2.x's chained-assignment check is sys.getrefcount(self.obj) <= 2; don't pin a third ref
                 return original_iloc_setitem(iloc_indexer, key, value)
@@ -868,10 +1220,15 @@ class ColumnAccessTracker:
                 def tracked_method(df_self, *args, **kwargs):
                     tracker = ColumnAccessTracker._get_active_tracker()
                     if tracker is not None:
-                        df_id = tracker.key(df_self)
-                        if df_id in tracker._id_to_path:
-                            cols = [str(c) for c in df_self.columns]
-                            tracker.record_read(df_id, cols)
+                        if name == 'apply' and _apply_is_by_row(args, kwargs):
+                            cols = _row_function_columns(args, kwargs, df_self)
+                            if cols is not None:
+                                df_id = tracker.key(df_self)
+                                if tracker.is_tracked(df_id):
+                                    tracker.record_read(df_id, cols)
+                                with _reads_suppressed(tracker, df_self):
+                                    return orig(df_self, *args, **kwargs)
+                        tracker.record_whole_read(df_self)
                     return orig(df_self, *args, **kwargs)
                 tracked_method.__name__ = name
                 tracked_method.__doc__ = orig.__doc__
@@ -887,10 +1244,7 @@ class ColumnAccessTracker:
             def tracked_values(df_self):
                 tracker = ColumnAccessTracker._get_active_tracker()
                 if tracker is not None:
-                    df_id = tracker.key(df_self)
-                    if df_id in tracker._id_to_path:
-                        cols = [str(c) for c in df_self.columns]
-                        tracker.record_read(df_id, cols)
+                    tracker.record_whole_read(df_self)
                 return original_values_fget(df_self)
 
             pd.DataFrame.values = property(tracked_values)
@@ -919,11 +1273,7 @@ class ColumnAccessTracker:
                         frames = []
                 for obj in frames:
                     if isinstance(obj, pd.DataFrame):
-                        df_id = tracker.key(obj)
-                        if df_id in tracker._id_to_path:
-                            tracker.record_read(
-                                df_id, [str(c) for c in obj.columns]
-                            )
+                        tracker.record_whole_read(obj)
             return original_concat(objs, *args, **kwargs)
 
         tracked_concat.__doc__ = original_concat.__doc__
@@ -936,13 +1286,33 @@ class ColumnAccessTracker:
         self._original_methods['DataFrame._set_axis'] = pd.DataFrame._set_axis
         original_set_axis = self._original_methods['DataFrame._set_axis']
 
+        # ``axis`` is the BlockManager axis: a DataFrame's columns are
+        # manager axis 0 and its index is manager axis 1 (AxisProperty).
+        # The original patch treated axis 0 as the index, so ``df.index = ...``
+        # went unrecorded and ``df.columns = ...`` became a Rows write.
         def patched_set_axis(df_self, axis, labels):
             tracker = ColumnAccessTracker._get_active_tracker()
-            if tracker is not None and tracker._cell_id is not None and axis == 0:
+            if tracker is None or tracker._cell_id is None:
+                return original_set_axis(df_self, axis, labels)
+            if axis == 1:
                 from flowbook.kernel_support.column_provenance import DataFrameProvenanceTracker
                 DataFrameProvenanceTracker.record_index_mutation(df_self, tracker._cell_id)
                 tracker.record_index_mutation(tracker.key(df_self))
-            return original_set_axis(df_self, axis, labels)
+                return original_set_axis(df_self, axis, labels)
+            with suspend_column_tracking():
+                pre_cols = [str(c) for c in df_self.columns]
+            result = original_set_axis(df_self, axis, labels)
+            with suspend_column_tracking():
+                post_cols = [str(c) for c in df_self.columns]
+            if post_cols != pre_cols:
+                df_id = tracker.key(df_self)
+                tracker.record_cols_write(df_id)
+                for col in set(pre_cols) - set(post_cols):
+                    tracker.record_column_deletion(df_id, col)
+                added = [c for c in post_cols if c not in set(pre_cols)]
+                if added:
+                    tracker.record_write(df_id, added)
+            return result
 
         pd.DataFrame._set_axis = patched_set_axis
 
@@ -970,6 +1340,7 @@ class ColumnAccessTracker:
                     pre_len = len(df_self)
                     pre_index = df_self.index.copy()
                     pre_dtypes = {str(c): t for c, t in df_self.dtypes.items()}
+                    pre_cols = [str(c) for c in df_self.columns]
 
                 result = original(df_self, *args, inplace=True, **kwargs)
 
@@ -977,6 +1348,7 @@ class ColumnAccessTracker:
                     len_changed = len(df_self) != pre_len
                     index_changed = not df_self.index.equals(pre_index)
                     post_dtypes = {str(c): t for c, t in df_self.dtypes.items()}
+                    post_cols = [str(c) for c in df_self.columns]
 
                 # Record OUTSIDE the suspension blocks — the record_* methods
                 # are no-ops while suspended.
@@ -993,6 +1365,15 @@ class ColumnAccessTracker:
                     if col in pre_dtypes and pre_dtypes[col] != post_dtypes[col]:
                         DataFrameProvenanceTracker.record_dtype_change(df_self, col, cell_id)
                         tracker.record_dtype_change(df_id, col)
+                if post_cols != pre_cols:
+                    # The column set changed (rename(columns=..., inplace=True)):
+                    # Cols(d), plus the labels that disappeared or appeared (CR-3)
+                    tracker.record_cols_write(df_id)
+                    for col in set(pre_cols) - set(post_cols):
+                        tracker.record_column_deletion(df_id, col)
+                    added = [c for c in post_cols if c not in set(pre_cols)]
+                    if added:
+                        tracker.record_write(df_id, added)
 
                 return result
             return wrapper
@@ -1015,6 +1396,122 @@ class ColumnAccessTracker:
                 self._original_methods[f'DataFrame.{method_name}'], method_name
             )
             setattr(pd.DataFrame, method_name, wrapped)
+
+        # ========== NDFrame.__finalize__ (derived frames, T1) ==========
+        # pandas calls result.__finalize__(source) on nearly every result it
+        # computes from a frame (selection, mask, copy, groupby aggregate,
+        # sort, head, arithmetic, ...; merge/concat pass the operation, whose
+        # .left/.right/.objs are the inputs). Recording result -> sources lets
+        # a later read of the result count as a read of the source frame.
+        self._original_methods['NDFrame.__finalize__'] = NDFrame.__finalize__
+        original_finalize = NDFrame.__finalize__
+
+        def tracked_finalize(obj, other, method=None, **kwargs):
+            result = original_finalize(obj, other, method=method, **kwargs)
+            tracker = ColumnAccessTracker._get_active_tracker()
+            if tracker is not None and not ColumnAccessTracker._suspended and isinstance(obj, pd.DataFrame):
+                if isinstance(other, pd.DataFrame):
+                    sources = [other]
+                elif hasattr(other, "objs"):
+                    sources = list(getattr(other, "objs") or [])
+                elif hasattr(other, "left") and hasattr(other, "right"):
+                    sources = [other.left, other.right]
+                else:
+                    sources = []
+                if sources:
+                    tracker.record_derivation(obj, sources)
+                    # gb[[cols]].mean(): pandas names the whole grouped frame as
+                    # the source, but the list fixes the result's columns
+                    if method == "groupby":
+                        gb = sys._getframe(1).f_locals.get("self")
+                        if isinstance(getattr(gb, "_selection", None), (list, tuple, pd.Index, np.ndarray)):
+                            tracker.record_columns_chosen(obj)
+            return result
+
+        NDFrame.__finalize__ = tracked_finalize
+
+        # ========== DataFrame.eval / DataFrame.query (T3) ==========
+        # Record the names the expression uses, not every column; pandas'
+        # resolvers touch every column internally.
+        for method_name in _EXPRESSION_METHODS:
+            original = getattr(pd.DataFrame, method_name, None)
+            if original is None:
+                continue
+            self._original_methods[f'DataFrame.{method_name}'] = original
+
+            def _make_expr_tracked(orig, name):
+                def tracked_expr(df_self, expr, *args, **kwargs):
+                    tracker = ColumnAccessTracker._get_active_tracker()
+                    if tracker is None:
+                        return orig(df_self, expr, *args, **kwargs)
+                    reads, _targets = _expression_names(expr)
+                    labels = {str(c) for c in df_self.columns}
+                    df_id = tracker.key(df_self)
+                    if tracker.is_tracked(df_id):
+                        tracker.record_read(df_id, sorted(reads & labels))
+                    with _reads_suppressed(tracker, df_self):
+                        return orig(df_self, expr, *args, **kwargs)
+                tracked_expr.__name__ = name
+                tracked_expr.__doc__ = orig.__doc__
+                return tracked_expr
+
+            setattr(pd.DataFrame, method_name, _make_expr_tracked(original, method_name))
+
+        # ========== DataFrame.__setattr__ (T3) ==========
+        # `df.a = v` on an existing column looks the attribute up first
+        # (a column read) and then assigns df['a'] (the write): a pure write.
+        self._original_methods['DataFrame.__setattr__'] = pd.DataFrame.__setattr__
+        original_setattr = pd.DataFrame.__setattr__
+
+        def tracked_setattr(df_self, name, value):
+            tracker = ColumnAccessTracker._get_active_tracker()
+            if tracker is None or name.startswith('_'):
+                return original_setattr(df_self, name, value)
+            from flowbook.kernel_support.structural_tracking import suspend_structural_tracking
+            with _reads_suppressed(tracker, df_self), suspend_structural_tracking():
+                return original_setattr(df_self, name, value)
+
+        pd.DataFrame.__setattr__ = tracked_setattr
+
+        # ========== .at / .iat setitem (AUDIT-4) ==========
+        # A single-cell update keeps the other rows: read and write of the column.
+        try:
+            from pandas.core.indexing import _AtIndexer, _iAtIndexer
+            for cls, cname in ((_AtIndexer, '_AtIndexer'), (_iAtIndexer, '_iAtIndexer')):
+                self._original_methods[f'{cname}.__setitem__'] = cls.__setitem__
+
+                def _make_at_setitem(orig, positional):
+                    def tracked_at_setitem(indexer, key, value):
+                        tracker = ColumnAccessTracker._get_active_tracker()
+                        if tracker is not None:
+                            df = indexer.obj
+                            if isinstance(df, pd.DataFrame) and isinstance(key, tuple) and len(key) == 2:
+                                col = key[1]
+                                if positional:
+                                    try:
+                                        col = df.columns[col]
+                                    except Exception:
+                                        col = None
+                                if col is not None:
+                                    k = tracker.key(df)
+                                    tracker.record_update_read(df, [str(col)])
+                                    tracker.record_write(k, [str(col)])
+                            del df
+                        return orig(indexer, key, value)
+                    return tracked_at_setitem
+
+                cls.__setitem__ = _make_at_setitem(cls.__setitem__, cname == '_iAtIndexer')
+                self._original_methods[f'{cname}.__getitem__'] = cls.__getitem__
+
+                def _make_at_getitem(orig, positional):
+                    def tracked_at_getitem(indexer, key):
+                        _record_indexer_getitem(indexer, key, positional)
+                        return orig(indexer, key)
+                    return tracked_at_getitem
+
+                cls.__getitem__ = _make_at_getitem(cls.__getitem__, cname == '_iAtIndexer')
+        except (ImportError, AttributeError):
+            pass
 
         # Save to class-level storage for other instances
         ColumnAccessTracker._class_original_methods = self._original_methods.copy()
@@ -1057,6 +1554,27 @@ class ColumnAccessTracker:
         if 'DataFrame._set_axis' in self._original_methods:
             pd.DataFrame._set_axis = self._original_methods['DataFrame._set_axis']
 
+        # Restore __finalize__, eval/query, __setattr__, at/iat
+        if 'NDFrame.__finalize__' in self._original_methods:
+            NDFrame.__finalize__ = self._original_methods['NDFrame.__finalize__']
+        for method_name in _EXPRESSION_METHODS:
+            key = f'DataFrame.{method_name}'
+            if key in self._original_methods:
+                setattr(pd.DataFrame, method_name, self._original_methods[key])
+        if 'DataFrame.__setattr__' in self._original_methods:
+            pd.DataFrame.__setattr__ = self._original_methods['DataFrame.__setattr__']
+        try:
+            from pandas.core.indexing import _AtIndexer, _iAtIndexer
+            for cls, cname in ((_AtIndexer, '_AtIndexer'), (_iAtIndexer, '_iAtIndexer')):
+                if f'{cname}.__getitem__' in self._original_methods:
+                    cls.__getitem__ = self._original_methods[f'{cname}.__getitem__']
+            if '_AtIndexer.__setitem__' in self._original_methods:
+                _AtIndexer.__setitem__ = self._original_methods['_AtIndexer.__setitem__']
+            if '_iAtIndexer.__setitem__' in self._original_methods:
+                _iAtIndexer.__setitem__ = self._original_methods['_iAtIndexer.__setitem__']
+        except (ImportError, AttributeError):
+            pass
+
         # Restore inplace methods
         for method_name in ['dropna', 'drop_duplicates', 'reset_index', 'set_index',
                             'sort_index', 'sort_values', 'rename', 'fillna', 'replace']:
@@ -1087,6 +1605,75 @@ class ColumnAccessTracker:
             pass
 
         self._original_methods.clear()
+
+
+def _indexer_reads(key, df: pd.DataFrame, positional: bool):
+    """What ``df.loc[key]`` (or ``iloc`` if ``positional``) depends on.
+
+    Returns (columns, column_set): the labels read, and whether the result also
+    depends on which columns ``df`` has. Only explicit labels do not: positions,
+    slices, masks, callables and row-only keys select other columns, or other
+    values, when the column set changes.
+    """
+    everything = [str(c) for c in df.columns]
+    if not isinstance(key, tuple) or len(key) != 2:
+        return everything, True
+    column_key = key[1]
+    if positional:
+        return [str(c) for c in _extract_columns_from_iloc_key(key, df)] or everything, True
+    if isinstance(column_key, slice):
+        try:
+            return [str(c) for c in df.columns[df.columns.slice_indexer(
+                column_key.start, column_key.stop, column_key.step)]], True
+        except (KeyError, TypeError, ValueError):
+            return everything, True
+    if _names_columns(column_key, df):
+        return _column_label_strings_from_iterable(column_key), False
+    try:
+        if not callable(column_key) and column_key in df.columns:
+            return _column_label_strings(column_key), False
+    except TypeError:
+        pass
+    return everything, True
+
+
+def _called_by_pandas() -> bool:
+    """Does the tracked access come from pandas' own code rather than the user's?"""
+    frame = sys._getframe(1)
+    while frame is not None:
+        module = frame.f_globals.get('__name__') or ''
+        if not module.startswith('flowbook.kernel_support.'):
+            return module.startswith('pandas.')
+        frame = frame.f_back
+    return False
+
+
+def _assigned_labels(key) -> Optional[list]:
+    """Column labels named by the key of ``df.loc[key] = v``, or None if it
+    selects columns another way (slice, mask, callable, rows only). The labels
+    need not exist yet: the assignment creates them."""
+    if not isinstance(key, tuple) or len(key) != 2:
+        return None
+    columns = key[1]
+    if isinstance(columns, (list, pd.Index, np.ndarray)):
+        labels = [_column_label_strings(c) for c in columns]
+        return [c for label in labels for c in label] if all(labels) else None
+    if isinstance(columns, slice) or callable(columns):
+        return None
+    return _column_label_strings(columns) or None
+
+
+def _record_indexer_getitem(indexer, key, positional: bool) -> None:
+    tracker = ColumnAccessTracker._get_active_tracker()
+    df = indexer.obj
+    if tracker is None or not isinstance(df, pd.DataFrame):
+        return
+    columns, column_set = _indexer_reads(key, df, positional)
+    tracker.record_read(tracker.key(df), columns)
+    # pandas also goes by position to columns it has already chosen (groupby agg);
+    # the method that does so is what reads the column set, or not
+    if column_set and not _called_by_pandas():
+        tracker.record_cols_read(df)
 
 
 def _extract_columns_from_loc_key(key, df: pd.DataFrame) -> list:

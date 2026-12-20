@@ -74,8 +74,8 @@ export interface IReproducibilityError {
  * Names align with formal predicates from [Inst-Run] specification:
  * - forward_stale: ForwardStale(R,W,i,j) - cell j>i reads/writes location that i wrote
  * - backward_stale: BackwardStale(W,W',i,j) - cell j<i was last writer of removed write
- * - no_read_before_write: ¬NoReadBeforeWrite - reads location written by later cell
- * - no_write_after_read: ¬NoWriteAfterRead - wrote location read by earlier fresh cell
+ * - no_read_before_write: ¬NoReadAboveWrite - reads location written by later cell
+ * - no_write_after_read: ¬NoWriteBelowRead - wrote location read by earlier fresh cell
  */
 export type BackendReasonType =
   | 'never_executed' // Cell has never been run
@@ -89,7 +89,9 @@ export type BackendReasonType =
   | 'no_read_and_write' // Cell reads and writes the same location (violation-derived)
   | 'write_before_read' // Cell reads a location no cell above writes (violation-derived)
   | 'unrecoverable_mutation' // Cell mutated state in place without rebinding (violation-derived)
-  | 'stale_read'; // Cell read a location whose last writer is stale (opt-in violation, FLOWBOOK_REJECT_STALE_READS)
+  | 'stale_read' // Cell read a location whose last writer is stale (opt-in violation, FLOWBOOK_REJECT_STALE_READS)
+  | 'execution_error' // Last run raised; state was rolled back
+  | 'accepted_violation'; // A violation was accepted (continue_after_violation); not rerun consistent
 
 /**
  * Frontend-computed reason types with human-readable formatting.
@@ -142,11 +144,15 @@ export type IStalenessReason =
  * Predicate types for formal predicate violations.
  * These match ErrorType enum in flowbook/kernel/models.py
  */
-export type PredicateType =
-  | 'no_read_and_write' // Cell reads and writes same location
-  | 'write_before_read' // Reads user var not written by earlier cell
-  | 'no_read_before_write' // Forward contamination
-  | 'no_write_after_read'; // Backward mutation
+export const PREDICATE_TYPES = [
+  'no_read_and_write', // Cell reads and writes same location
+  'write_before_read', // Reads user var not written by earlier cell
+  'no_read_before_write', // Forward contamination
+  'no_write_after_read', // Backward mutation
+  'unrecoverable_mutation', // In-place mutation the cell's writes do not cover
+  'stale_read' // Read of a location whose last writer is stale (opt-in)
+] as const;
+export type PredicateType = (typeof PREDICATE_TYPES)[number];
 
 /**
  * Unified predicate violation sent by kernel.
@@ -267,7 +273,8 @@ export function writeConflictsRead(w: IWriteLoc, r: IReadLoc): boolean {
       return false;
 
     case 'file':
-      return r.type === 'file' && w.name === r.name;
+      // File(*) (shell cell magic) conflicts with every file read
+      return r.type === 'file' && (w.name === r.name || w.name === '*');
 
     default:
       return false;

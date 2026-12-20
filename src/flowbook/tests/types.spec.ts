@@ -14,10 +14,20 @@ import {
   writeConflictsRead,
   findConflictingReads,
   formatReadLoc,
-  escapeHtml
+  escapeHtml,
+  PREDICATE_TYPES
 } from '../types';
 
 import conflictCases from './fixtures/conflict_cases.json';
+import errorTypes from './fixtures/error_types.json';
+
+describe('PredicateType — shared ErrorType fixture', () => {
+  it('lists exactly the kernel ErrorType values', () => {
+    expect([...PREDICATE_TYPES].sort()).toEqual(
+      [...(errorTypes as { error_types: string[] }).error_types].sort()
+    );
+  });
+});
 
 interface IConflictCase {
   desc: string;

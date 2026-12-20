@@ -186,6 +186,12 @@ Test files:
 - test_pytorch_diff.py: PyTorch diff comparison tests
 """
 
+import types
+import random
+import inspect
+import functools
+import contextlib
+import dis
 from abc import ABC, abstractmethod
 from typing import Any, Optional, List, Tuple, Dict
 import numpy as np
@@ -348,6 +354,10 @@ KERAS_MODEL_INTERNALS = frozenset({
     'history', 'stop_training',
     # Common attribute names that are Keras-managed
     'supports_masking', 'stateful', 'dynamic',
+    # Methods Keras 3 wraps per instance (Layer.__new__), so they sit in __dict__
+    'build', 'quantize',
+    # Compiled step functions Keras caches on the model by fit/evaluate/predict
+    'train_function', 'test_function', 'predict_function',
 })
 
 KERAS_LAYER_INTERNALS = frozenset({
@@ -357,7 +367,128 @@ KERAS_LAYER_INTERNALS = frozenset({
     'supports_masking', 'stateful', 'dynamic',
     # Recurrent layer specifics
     'states', 'cell', 'return_sequences', 'return_state',
+    # Methods Keras 3 wraps per instance (Layer.__new__), so they sit in __dict__
+    'build', 'quantize',
+    # Compiled step functions Keras caches on the model by fit/evaluate/predict
+    'train_function', 'test_function', 'predict_function',
 })
+
+
+def is_keras_model(obj: Any) -> bool:
+    """Is ``obj`` a Keras model, of Keras's own or a user-defined class? Does not import Keras."""
+    models = [base for base in type(obj).__mro__ if base.__name__ in ('Model', 'Sequential')]
+    return bool(models) and (_is_keras_class(type(obj)) or any(map(_is_keras_class, models)))
+
+
+def _is_keras_class(cls: type) -> bool:
+    module = getattr(cls, '__module__', None)
+    return isinstance(module, str) and module.startswith(('keras', 'tensorflow.keras', 'tf_keras'))
+
+
+def has_user_keras_classes(model: Any) -> bool:
+    """Is the model, or a layer in it, of a class defined outside Keras?"""
+    if not _is_keras_class(type(model)):
+        return True
+    return any(not _is_keras_class(type(layer)) for layer in model._flatten_layers())
+
+
+def _holds_keras_parts(value: Any) -> bool:
+    """Is ``value``, or anything in the container ``value``, a layer, variable or metric?"""
+    if isinstance(value, dict):
+        return any(_holds_keras_parts(v) for v in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_holds_keras_parts(v) for v in value)
+    return any(base.__name__ in ('Layer', 'Variable', 'KerasVariable', 'Metric', 'SeedGenerator', 'BaseOptimizer')
+               and _is_keras_class(base) for base in type(value).__mro__)
+
+
+def _stored_attribute_names(code) -> set:
+    """Names assigned as attributes (``x.name = ...``) anywhere in a code object."""
+    names = {i.argval for i in dis.get_instructions(code) if i.opname == "STORE_ATTR"}
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            names |= _stored_attribute_names(const)
+    return names
+
+
+@functools.lru_cache(maxsize=None)
+def _keras_assigned_attributes(cls: type) -> frozenset:
+    """
+    Attribute names that Keras's own code assigns on instances of ``cls``.
+
+    Keras keeps its configuration and caches in public instance attributes
+    (``units``, ``kernel_initializer``, ``supports_jit``, ``predict_function``),
+    and the set differs by version and by layer type. Reading the names out of
+    the Keras classes in the MRO separates them from attributes the user added,
+    without listing them by hand. Classes outside Keras are not read, so the
+    attributes of a user's own layer class count as custom.
+    """
+    names = set()
+    for base in cls.__mro__:
+        if not (base.__module__ or "").startswith(("keras", "tensorflow.keras")):
+            continue
+        for member in vars(base).values():
+            if isinstance(member, property):
+                functions = [member.fget, member.fset]
+            else:
+                functions = [getattr(member, "__func__", member)]
+            for function in functions:
+                try:
+                    function = inspect.unwrap(function)
+                except ValueError:
+                    continue
+                code = getattr(function, "__code__", None)
+                if code is not None:
+                    names |= _stored_attribute_names(code)
+    return frozenset(names)
+
+
+def _keras_custom_attributes(obj: Any, internals: frozenset) -> Dict[str, Any]:
+    """The public attributes of a Keras model or layer that the user added."""
+    assigned = _keras_assigned_attributes(type(obj))
+    return {key: value for key, value in obj.__dict__.items()
+            if not key.startswith('_') and key not in internals and key not in assigned}
+
+
+def _untracked(value: Any) -> Any:
+    """
+    Plain list/dict/set for the Tracked* containers Keras 3 stores in place of an
+    assigned one. The wrappers refer to the model's tracker, whose object ids
+    differ between any two models; Keras wraps again on assignment to the copy.
+    """
+    if type(value).__name__ in ('TrackedList', 'TrackedDict', 'TrackedSet'):
+        if isinstance(value, dict):
+            return {k: _untracked(v) for k, v in value.items()}
+        return (list if isinstance(value, list) else set)(_untracked(v) for v in value)
+    if type(value) in (list, tuple):
+        return type(value)(_untracked(v) for v in value)
+    if type(value) is dict:
+        return {k: _untracked(v) for k, v in value.items()}
+    return value
+
+
+def keras_optimizer_state(model: Any) -> Optional[Dict[str, Any]]:
+    """Configuration and variable values of a compiled model's optimizer, or None."""
+    optimizer = getattr(model, 'optimizer', None)
+    if optimizer is None:
+        return None
+    if hasattr(optimizer, 'get_weights'):  # Keras 2
+        values = [np.array(w) for w in optimizer.get_weights()]
+    else:
+        values = [np.array(v) for v in optimizer.variables]
+    return {'config': optimizer.get_config(), 'built': bool(getattr(optimizer, 'built', values)),
+            'weights': values}
+
+
+def _keras_values_equal(a: Any, b: Any) -> bool:
+    """Equality for captured attributes; arrays are compared by content."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_keras_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and type(a) is type(b):
+        return len(a) == len(b) and all(map(_keras_values_equal, a, b))
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return np.array_equal(a, b)
+    return bool(a == b)
 
 
 class KerasModelHandler(OpaqueHandler):
@@ -376,14 +507,7 @@ class KerasModelHandler(OpaqueHandler):
 
     def can_handle(self, obj: Any) -> bool:
         """Check if obj is a Keras model."""
-        type_name = type(obj).__name__
-        module = type(obj).__module__ or ""
-
-        if not (module.startswith("keras") or module.startswith("tensorflow.keras")):
-            return False
-
-        # Handle Sequential, Functional, and Model subclasses
-        return type_name in ("Sequential", "Functional") or "Model" in type_name
+        return is_keras_model(obj)
 
     def is_checkpointable(self, obj: Any) -> Tuple[bool, Optional[str]]:
         """Check if model is built and can be checkpointed."""
@@ -404,7 +528,7 @@ class KerasModelHandler(OpaqueHandler):
 
         Filters out:
         - Private attributes (starting with _)
-        - Known framework internals
+        - Known framework internals and attributes Keras's own code assigns
 
         Raises:
             TypeError: If any custom attribute cannot be deepcopied
@@ -412,16 +536,12 @@ class KerasModelHandler(OpaqueHandler):
         from flowbook.kernel_support.deepcopy import deepcopy as flowbook_deepcopy
 
         captured = {}
-        for key, value in obj.__dict__.items():
-            # Skip private attributes
-            if key.startswith('_'):
-                continue
-            # Skip known internals
-            if key in internals:
-                continue
+        for key, value in _keras_custom_attributes(obj, internals).items():
+            if _holds_keras_parts(value):
+                continue  # covered by the layers and weights
             # Attempt to deep copy - fail if not possible
             try:
-                captured[key] = flowbook_deepcopy(value, {})
+                captured[key] = flowbook_deepcopy(_untracked(value), {})
             except Exception as e:
                 raise TypeError(
                     f"Cannot checkpoint Keras {obj_desc}: custom attribute '{key}' "
@@ -454,6 +574,8 @@ class KerasModelHandler(OpaqueHandler):
         Returns dict with:
         - 'weights': list of numpy arrays (deep copied)
         - 'optimizer_weights': optimizer state if compiled, else None
+        - 'optimizer_config', 'compile_args': to compile the copy the same way
+        - 'variables': every variable, including dropout seeds
         - 'input_shape': for rebuilding
         - 'model_dict': custom model-level attributes
         - 'layer_dicts': custom layer-level attributes
@@ -465,29 +587,44 @@ class KerasModelHandler(OpaqueHandler):
             'input_shape': obj.input_shape,
             'optimizer_weights': None,
             'optimizer_config': None,
-            'loss': None,
-            'metrics': None,
-            # NEW: Capture custom attributes
+            'compile_args': None,
+            # Custom attributes
             'model_dict': self._capture_model_dict(obj),
             'layer_dicts': self._capture_layer_dicts(obj),
         }
 
+        # Random seeds (dropout) and the like, which get_weights() leaves out
+        state['variables'] = [np.array(v) for v in getattr(obj, 'variables', [])]
+
         # Capture optimizer state if model is compiled
-        if hasattr(obj, 'optimizer') and obj.optimizer is not None:
-            try:
-                opt_weights = obj.optimizer.get_weights()
-                if opt_weights:
-                    state['optimizer_weights'] = [w.copy() for w in opt_weights]
-                state['optimizer_config'] = obj.optimizer.get_config()
-                state['loss'] = obj.loss
-                # Get metric names for recompilation
-                if obj.metrics:
-                    state['metrics'] = [m.name if hasattr(m, 'name') else str(m)
-                                       for m in obj.metrics]
-            except Exception:
-                pass  # Optimizer state capture is best-effort
+        optimizer = keras_optimizer_state(obj)
+        if optimizer is not None:
+            state['optimizer_config'] = optimizer['config']
+            if optimizer['built']:
+                state['optimizer_weights'] = optimizer['weights']
+            state['compile_args'] = self._compile_args(obj)
 
         return state
+
+    @staticmethod
+    def _compile_args(model: Any) -> Dict[str, Any]:
+        """The arguments of the model's compile() call, except the optimizer."""
+        compile_config = getattr(model, '_compile_config', None)
+        recorded = getattr(compile_config, 'config', None)
+        if recorded is None:  # Keras 2
+            return {'loss': model.loss, 'metrics': [m.name for m in model.metrics] or None}
+        return {key: value for key, value in recorded.items() if key != 'optimizer'}
+
+    @staticmethod
+    def _fresh_metrics(value: Any) -> Any:
+        """Metric objects accumulate state, so the copy gets its own."""
+        if isinstance(value, dict):
+            return {k: KerasModelHandler._fresh_metrics(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value)(KerasModelHandler._fresh_metrics(v) for v in value)
+        if hasattr(value, 'update_state') and hasattr(value, 'get_config'):
+            return type(value).from_config(value.get_config())
+        return value
 
     def copy_with_state(self, obj: Any, state: Dict[str, Any], memo: dict) -> Any:
         """
@@ -512,15 +649,28 @@ class KerasModelHandler(OpaqueHandler):
         except ImportError:
             from keras.models import clone_model
 
-        # Clone architecture (fast - just recreates layer structure)
-        model_copy = clone_model(obj)
+        # A distributed model's copy belongs to the same strategy
+        strategy = getattr(obj, '_distribute_strategy', None)
+        scope = strategy.scope() if strategy is not None else contextlib.nullcontext()
 
-        # Build with same input shape
-        if state['input_shape'] is not None:
-            model_copy.build(state['input_shape'])
+        # Clone architecture (fast - just recreates layer structure). Keras draws
+        # initializer seeds from Python's generator; the user's sequence must not move.
+        python_random_state = random.getstate()
+        try:
+            with scope:
+                model_copy = clone_model(obj)
+                # Build with same input shape
+                if state['input_shape'] is not None and not model_copy.built:
+                    model_copy.build(state['input_shape'])
+        finally:
+            random.setstate(python_random_state)
 
         # Restore weights
         model_copy.set_weights(state['weights'])
+        variables = list(getattr(model_copy, 'variables', []))
+        if [tuple(v.shape) for v in variables] == [v.shape for v in state['variables']]:
+            for variable, value in zip(variables, state['variables']):
+                variable.assign(value)
 
         # Register in memo before restoring custom attrs
         memo[obj_id] = model_copy
@@ -543,30 +693,30 @@ class KerasModelHandler(OpaqueHandler):
                         except Exception:
                             pass
 
-        # Optionally restore optimizer state
         if state.get('optimizer_config') is not None:
-            try:
-                # Get optimizer class
-                opt_class = type(obj.optimizer)
-                new_optimizer = opt_class.from_config(state['optimizer_config'])
-
-                # Recompile
-                model_copy.compile(
-                    optimizer=new_optimizer,
-                    loss=state['loss'],
-                    metrics=state['metrics'],
-                )
-
-                # Restore optimizer weights if available
-                if state['optimizer_weights'] is not None:
-                    try:
-                        model_copy.optimizer.set_weights(state['optimizer_weights'])
-                    except Exception:
-                        pass  # Optimizer weight restoration is best-effort
-            except Exception:
-                pass  # Compilation restoration is best-effort
+            self._restore_compiled(obj, model_copy, state)
 
         return model_copy
+
+    def _restore_compiled(self, obj: Any, model_copy: Any, state: Dict[str, Any]) -> None:
+        """Compile the copy as the original was and restore the optimizer's variables."""
+        optimizer = type(obj.optimizer).from_config(state['optimizer_config'])
+        compile_args = {key: self._fresh_metrics(value) if 'metrics' in key else value
+                        for key, value in state['compile_args'].items()}
+        model_copy.compile(optimizer=optimizer, **compile_args)
+        values = state['optimizer_weights']
+        if values is None:
+            return
+        if hasattr(optimizer, 'get_weights'):  # Keras 2
+            optimizer.build(model_copy.trainable_variables)
+            optimizer.set_weights(values)
+            return
+        # The slots belong to the variables the optimizer was built for, which are not
+        # the currently trainable ones if a layer was frozen or unfrozen since
+        counterpart = {id(v): c for v, c in zip(obj.variables, model_copy.variables, strict=True)}
+        model_copy.optimizer.build([counterpart[id(v)] for v in obj.optimizer._trainable_variables])
+        for variable, value in zip(model_copy.optimizer.variables, values, strict=True):
+            variable.assign(value)
 
     def states_equal(self, state1: Dict[str, Any], state2: Dict[str, Any]) -> bool:
         """Compare weights and custom attributes for equality."""
@@ -583,15 +733,8 @@ class KerasModelHandler(OpaqueHandler):
             if not np.allclose(w1, w2, rtol=1e-5, atol=1e-8):
                 return False
 
-        # Compare custom model attributes
-        if state1.get('model_dict') != state2.get('model_dict'):
-            return False
-
-        # Compare custom layer attributes
-        if state1.get('layer_dicts') != state2.get('layer_dicts'):
-            return False
-
-        return True
+        return (_keras_values_equal(state1.get('model_dict'), state2.get('model_dict'))
+                and _keras_values_equal(state1.get('layer_dicts'), state2.get('layer_dicts')))
 
     def get_traversable_attrs(self, obj: Any) -> Dict[str, Any]:
         """
@@ -602,23 +745,10 @@ class KerasModelHandler(OpaqueHandler):
         """
         attrs = {}
 
-        # Model-level custom attributes
-        for key, value in obj.__dict__.items():
-            if key.startswith('_'):
-                continue
-            if key in KERAS_MODEL_INTERNALS:
-                continue
-            attrs[key] = value
-
-        # Layer-level custom attributes
-        if hasattr(obj, 'layers'):
-            for i, layer in enumerate(obj.layers):
-                for key, value in layer.__dict__.items():
-                    if key.startswith('_'):
-                        continue
-                    if key in KERAS_LAYER_INTERNALS:
-                        continue
-                    attrs[f"layers[{i}].{key}"] = value
+        attrs.update(_keras_custom_attributes(obj, KERAS_MODEL_INTERNALS))
+        for i, layer in enumerate(getattr(obj, 'layers', ())):
+            for key, value in _keras_custom_attributes(layer, KERAS_LAYER_INTERNALS).items():
+                attrs[f"layers[{i}].{key}"] = value
 
         return attrs
 
@@ -636,12 +766,9 @@ def _maybe_register_keras_handler(obj: Any) -> None:
     if _keras_handler_registered:
         return
 
-    module = type(obj).__module__ or ""
-    if module.startswith("keras") or module.startswith("tensorflow.keras"):
-        type_name = type(obj).__name__
-        if type_name in ("Sequential", "Functional") or "Model" in type_name:
-            OpaqueRegistry.register(KerasModelHandler())
-            _keras_handler_registered = True
+    if is_keras_model(obj):
+        OpaqueRegistry.register(KerasModelHandler())
+        _keras_handler_registered = True
 
 
 def reset_keras_handler():

@@ -14,7 +14,7 @@ from jupyter_client import BlockingKernelClient, KernelManager
 from jupyter_client.kernelspec import NoSuchKernel
 
 from flowbook import make_kernels
-from flowbook.server.kernel_manager import FlowbookKernelClient
+from flowbook.server.kernel_manager import ServerKernelClient
 from flowbook.util.output import error, log, timer
 
 
@@ -61,7 +61,7 @@ def start_kernel(
     Args:
         kernel_name: Kernel spec name (e.g., "flowbook_kernel").
         client_factory: Callable that creates the client given a kernel_id.
-            Defaults to FlowbookKernelClient.
+            Defaults to ServerKernelClient.
         max_attempts: Number of startup attempts before giving up.
         extra_env: Optional environment variables to set during startup.
 
@@ -72,7 +72,7 @@ def start_kernel(
         Exception: If kernel fails to start after all attempts.
     """
     if client_factory is None:
-        client_factory = lambda kid: FlowbookKernelClient(kernel_id=kid)
+        client_factory = lambda kid: ServerKernelClient(kernel_id=kid)
 
     old_env = {}
     if extra_env:
@@ -310,7 +310,7 @@ def setup_kernel(
     cwd: Optional[str] = None,
     stdout=None,
     stderr=None,
-) -> Tuple[Optional[KernelManager], FlowbookKernelClient]:
+) -> Tuple[Optional[KernelManager], ServerKernelClient]:
     """
     Start a new kernel or connect to an existing one.
 
@@ -324,7 +324,7 @@ def setup_kernel(
             its JSON-RPC channel and must never be shared.
 
     Returns:
-        Tuple of (KernelManager or None, FlowbookKernelClient)
+        Tuple of (KernelManager or None, ServerKernelClient)
         KernelManager is only returned if a new kernel was started.
 
     Raises:
@@ -353,7 +353,7 @@ def setup_kernel(
                     kernel_id = "unknown"
 
                 # Create kernel client and connect using the connection info
-                kernel_client = FlowbookKernelClient(kernel_id=kernel_id)
+                kernel_client = ServerKernelClient(kernel_id=kernel_id)
                 kernel_client.load_connection_info(connection_info)
                 kernel_client.start_channels()
                 kernel_client.wait_for_ready(timeout=30)
@@ -397,7 +397,7 @@ def setup_kernel(
                         launch_kwargs["stderr"] = stderr
                     kernel_manager.start_kernel(**launch_kwargs)
 
-                    kernel_client = FlowbookKernelClient(kernel_id=kernel_manager.kernel_id)
+                    kernel_client = ServerKernelClient(kernel_id=kernel_manager.kernel_id)
                     kernel_client.load_connection_info(kernel_manager.get_connection_info())
                     kernel_client.start_channels()
 
@@ -418,7 +418,7 @@ def setup_kernel(
                                 raise RuntimeError(f"Kernel failed to become ready after {max_ready_retries} attempts: {e}")
                             time.sleep(0.5)
 
-                    assert isinstance(kernel_client, FlowbookKernelClient)
+                    assert isinstance(kernel_client, ServerKernelClient)
                     log("Kernel started successfully")
                     break
 
@@ -492,7 +492,7 @@ def save_notebook(
 
 
 def cleanup_kernel(
-    kernel_client: Optional[FlowbookKernelClient],
+    kernel_client: Optional[ServerKernelClient],
     kernel_manager: Optional[KernelManager],
     connection_file: Optional[str] = None
 ) -> None:
