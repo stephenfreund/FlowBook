@@ -323,7 +323,7 @@ class KernelPool:
         with self._lock:
             q = self._spares.popleft()
         self._spawn()
-        got = q.get(timeout=EXEC_TIMEOUT * 2)
+        got = q.get(timeout=EXEC_TIMEOUT * 4)  # covers boot retries
         if isinstance(got, BaseException):
             raise got
         return got

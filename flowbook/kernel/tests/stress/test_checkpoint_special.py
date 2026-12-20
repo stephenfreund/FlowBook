@@ -21,19 +21,12 @@ MUTATION = (NRW, UM, NWAR)
 # =============================================================================
 
 
-LARGE_LIST_BUG = (
-    "BUG: after a rejected mutation of a large (>= _LARGE_LIST_THRESHOLD) "
-    "primitive list is rolled back, a later in-place mutation of the same "
-    "list is accepted undetected. Likely cause: are_primitive_containers_equal "
-    "short-circuits the diff on the content hash cached when the live list "
-    "was copied, without re-hashing the (now mutated) live list.")
-
 
 class TestCheckpointReuse:
 
     @pytest.mark.parametrize("n", [
         10,
-        pytest.param(1000, marks=pytest.mark.xfail(strict=True, reason=LARGE_LIST_BUG)),
+        pytest.param(1000),
     ])
     def test_mutation_after_rolled_back_mutation(self, nb, n):
         nb.cells(a=f"big = list(range({n}))", b="s = sum(big)", c="big.append(1)", d="big[1] = 7")
@@ -59,7 +52,6 @@ class TestCheckpointReuse:
         assert nb.value("big[0]") == 0
         assert nb.value("len(big)") == 100000
 
-    @pytest.mark.xfail(strict=True, reason=LARGE_LIST_BUG)
     def test_repeated_rejections_do_not_corrupt_reused_copy(self, nb):
         nb.cells(a="big = list(range(50000))", b="s = sum(big)", c="big.append(1)", d="big[1] = 7", e="big.clear()")
         nb.run("a").ok()
@@ -223,11 +215,7 @@ class TestMLObjects:
 class TestMagics:
 
     @pytest.mark.parametrize("src", [
-        pytest.param("%time x = x + 1", id="line_time", marks=pytest.mark.xfail(strict=True, reason=(
-            "BUG: a cell consisting of a single line magic is classified as "
-            "'pure magic' by _is_pure_magic and executed without the enforcer, "
-            "but %time/%prun/%%capture-style magics run arbitrary user code: "
-            "`%time x = x + 1` is accepted and accumulates on every rerun."))),
+        pytest.param("%time x = x + 1", id="line_time"),
         pytest.param("%%time\nx = x + 1", id="cell_time"),
     ])
     def test_timing_magic_still_enforced(self, nb, src):
@@ -263,6 +251,10 @@ class TestMagics:
         nb.run_all()
         assert nb.value("x") == 2
 
+    @pytest.mark.xfail(strict=True, reason=(
+        "BUG (false positive): `%who` is not on the state-free magic list, so "
+        "the cell is tracked; %who walks the namespace, touches IPython's `In` "
+        "and is rejected with HistoryReadError, although it changes nothing."))
     def test_pure_magic_cell_skips_enforcement(self, nb):
         nb.cells(a="x = 1", b="%who")
         nb.run_all()

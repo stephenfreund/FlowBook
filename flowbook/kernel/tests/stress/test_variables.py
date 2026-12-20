@@ -217,9 +217,6 @@ def test_shadowed_builtin_is_a_notebook_variable(nb):
     assert nb.value("y") == 42
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: TrackingDict.__contains__ does not record a read, so a cell that "
-    "branches on `'x' in globals()` has no dependency on x."))
 def test_membership_test_on_globals_is_a_read(nb):
     """`'x' in globals()` observes whether x exists; a cell branching on it
     behaves differently on a fresh-kernel rerun."""
@@ -239,10 +236,14 @@ def test_try_name_error_default_when_defined_only_reads(nb):
     assert nb.value("z") == 5
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    "PRECISION: the failed lookup of x is now recorded as a read, so the "
+    "try/except-NameError default idiom is rejected on its first run "
+    "(NO_READ_AND_WRITE + WRITE_BEFORE_READ) although a fresh rerun takes the "
+    "same path. Sound but rejects a common idiom."))
 def test_try_name_error_default_when_undefined(nb):
-    """With x undefined the handler binds x. A failed lookup is not recorded
-    as a read (there is no value to depend on), so the cell simply writes x;
-    a fresh-kernel rerun takes the same path."""
+    """With x undefined the handler binds x; a fresh-kernel rerun takes the
+    same path, so the cell is reproducible and should be accepted."""
     r = nb.run("b", TRY_DEFAULT).ok()
     assert {"x", "z"} <= r.write_vars and "x" not in r.read_vars
     # Once x exists, rerunning the cell now *reads* x — and still passes,

@@ -21,11 +21,6 @@ MUTATION = (NRW, UM, NWAR)
 # =============================================================================
 
 
-KEY_ORDER_BUG = (
-    "BUG (minor): key-order-only mutations are invisible to the diff, which "
-    "compares mappings with order-insensitive equality; OrderedDict equality "
-    "is order-sensitive, and list(d)/repr(d) observe order for every dict.")
-
 MUTATIONS = [
     # (id, setup in cell a, mutation in cell b, expression, expected value after rollback)
     ("list_append", "v = [1, 2]", "v.append(3)", "v", [1, 2]),
@@ -63,8 +58,7 @@ MUTATIONS = [
     ("mutation_in_comprehension", "v = [[1], [2]]", "[l.clear() for l in v]", "v", [[1], [2]]),
     ("mutation_in_for_loop", "v = [[1], [2]]", "for l in v:\n    l.append(0)", "v", [[1], [2]]),
     ("deque_append", "import collections\nv = collections.deque([1])", "v.append(2)", "list(v)", [1]),
-    pytest.param("ordered_dict_move", "import collections\nv = collections.OrderedDict(a=1, b=2)", "v.move_to_end('a')", "list(v)", ["a", "b"],
-                 marks=pytest.mark.xfail(strict=True, reason=KEY_ORDER_BUG)),
+    pytest.param("ordered_dict_move", "import collections\nv = collections.OrderedDict(a=1, b=2)", "v.move_to_end('a')", "list(v)", ["a", "b"]),
     ("counter_update", "import collections\nv = collections.Counter('ab')", "v.update('a')", "dict(v)", {"a": 1, "b": 1}),
     ("defaultdict_read_inserts", "import collections\nv = collections.defaultdict(list)", "n = len(v['missing'])", "dict(v)", {}),
     ("array_module", "import array\nv = array.array('i', [1])", "v.append(2)", "v.tolist()", [1]),
@@ -109,12 +103,6 @@ def test_mutating_own_fresh_value_is_fine(nb, setup, mutation, expr, expected):
 # Aliasing: two names (or containers) sharing one object
 # =============================================================================
 
-
-FUNCTION_STATE_BUG = (
-    "BUG: state reachable only through a function object (mutable default "
-    "arguments, closure cells) is not compared by the diff, so a cell that "
-    "calls such a function and mutates that state is accepted, and rerunning "
-    "it drifts.")
 
 
 class TestAliasing:
@@ -187,7 +175,6 @@ class TestAliasing:
         assert nb.value("v[0]") == 1
         assert nb.value("v[1] is v") is True
 
-    @pytest.mark.xfail(strict=True, reason=FUNCTION_STATE_BUG)
     def test_mutation_of_function_default_argument(self, nb):
         """A mutable default is state hidden inside a function object: each
         call grows it, so a cell calling acc() is not rerun consistent."""
@@ -195,7 +182,6 @@ class TestAliasing:
         nb.run("a").ok()
         nb.run("b").rejected_any(*MUTATION)
 
-    @pytest.mark.xfail(strict=True, reason=FUNCTION_STATE_BUG)
     def test_closure_cell_mutation(self, nb):
         src = (
             "def make():\n"
@@ -432,7 +418,6 @@ class TestUnusualObjects:
         nb.run("b").rejected_any(*MUTATION)
         assert nb.value("type(v[0]).__name__") == "int"
 
-    @pytest.mark.xfail(strict=True, reason=KEY_ORDER_BUG)
     def test_dict_order_change_is_mutation(self, nb):
         nb.cells(a="v = {'a': 1, 'b': 2}", b="x = v.pop('a')\nv['a'] = x")
         nb.run("a").ok()

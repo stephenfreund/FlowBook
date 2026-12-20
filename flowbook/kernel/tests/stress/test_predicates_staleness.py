@@ -55,11 +55,6 @@ class TestWriteBeforeRead:
         nb.run("a", "y = undefined_thing + 1").python_error("NameError")
         assert not nb.defined("y")
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: _check_write_before_read exempts any name present in the namespace "
-        "('ambient'), even one only a since-edited cell ever wrote. Editing "
-        "`x = 1` into `y = x + 1` is accepted with every cell clean, but a "
-        "fresh rerun raises NameError."))
     def test_edit_away_own_definition_then_read_it(self, nb):
         nb.cells(a="w = 0", b="x = 1")
         nb.run_all()
@@ -69,11 +64,6 @@ class TestWriteBeforeRead:
         if r.status == "ok":
             nb.assert_rerun_consistent()
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: after deleting the only cell that wrote x, x lingers in the "
-        "namespace and counts as 'ambient', so rerunning the stale reader is "
-        "accepted and the notebook is all-clean, yet a fresh rerun raises "
-        "NameError."))
     def test_delete_only_writer_then_rerun_reader(self, nb):
         nb.cells(a="x = 1", b="y = x")
         nb.run_all()
@@ -112,7 +102,8 @@ class TestNoReadBeforeWrite:
         nb.run_all()
         nb.set_order(["b", "a"])
         assert "b" in nb.stale()
-        nb.run("b").rejected(NRBW)
+        # x is both unwritten above (WBR) and written below (NRBW).
+        nb.run("b").rejected_any(NRBW, WBR)
 
     def test_moving_back_restores_clean(self, nb):
         nb.cells(a="x = 1", b="y = x")
@@ -301,11 +292,6 @@ class TestEdits:
         nb.run_all()
         assert nb.edit("b", "y = x + 100") == ["b"]
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: check() takes the rollback snapshot, then clear_pre_execution_reasons "
-        "drops CODE_CHANGED; CellStateSnapshot has no `reasons` field, so "
-        "rollback_last_check cannot restore it. A rejected rerun of an edited "
-        "cell leaves it reported CLEAN with source that never committed."))
     def test_rejected_rerun_keeps_cell_stale(self, nb):
         nb.cells(a="x = 1", b="y = x")
         nb.run_all()
@@ -371,12 +357,8 @@ class TestStructure:
         nb.run_all()
         nb.set_order(["b", "c", "a"])
         assert "b" in nb.stale()
-        nb.run("b").rejected(NRBW)
+        nb.run("b").rejected_any(NRBW, WBR)
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: _handle_moves only checks write▷read conflicts between crossed "
-        "cells. Swapping two writers of x marks nothing stale, so the session "
-        "keeps x=2/y=2 while a fresh top-to-bottom run yields x=1/y=1."))
     def test_swap_two_writers_of_same_name(self, nb):
         nb.cells(a="x = 1", b="x = 2", c="y = x")
         nb.run_all()

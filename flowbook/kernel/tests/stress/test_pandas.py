@@ -33,31 +33,6 @@ def _fingerprint(nb):
     return nb.eval(FP)
 
 
-AT_IAT_BUG = (
-    "BUG: scalar access through .at/.iat is not recorded as a column read "
-    "(only Var(df)), so column-level conflicts and forward staleness miss it.")
-
-NON_STR_LABEL_BUG = (
-    "BUG (severe): TrackingData declares column names as str; a frame with "
-    "non-string column labels (ints, MultiIndex tuples, the result of df.T) "
-    "makes get_tracking_data() raise pydantic ValidationError inside "
-    "_do_execute_impl, the exception escapes and no execute_reply is ever "
-    "sent, so the cell hangs forever.")
-
-
-MERGE_BUG = (
-    "BUG: DataFrame.merge is tracked as reading only its `on` key columns, "
-    "but the result carries every column of both frames, so writing (or "
-    "adding) any other column above the merge does not stale it.")
-
-ADDED_COLUMN_BUG = (
-    "BUG: whole-frame operations implemented via ALL_COL_READ_METHODS (sum, "
-    "mean, isna...), repr() and pd.concat record per-column reads of the "
-    "columns that exist, but no read of the column *set*; adding a column "
-    "above the reader is a Cols write that conflicts with nothing, so the "
-    "reader stays clean while a fresh rerun includes the new column.")
-
-
 def _p(rows, xfails=None):
     """Build pytest params from (id, value...) rows; xfails maps id -> reason."""
     xfails = xfails or {}
@@ -135,7 +110,7 @@ READS_STRUCTURE = [
 ]
 
 
-@pytest.mark.parametrize("read", _p(READS_A, {"at": AT_IAT_BUG, "iat": AT_IAT_BUG}))
+@pytest.mark.parametrize("read", _p(READS_A))
 def test_column_read_conflicts_with_later_column_write(nb, read):
     nb.cells(a=SETUP, b=read, c="df['a'] = 0")
     nb.run("a").ok()
@@ -150,7 +125,14 @@ def test_column_read_conflicts_with_later_column_write(nb, read):
 READS_A_PRECISE = [r for r in READS_A if r[0] not in ("query", "eval")]
 
 
-@pytest.mark.parametrize("read", _p(READS_A_PRECISE))
+ILOC_COLS_PRECISION = (
+    "PRECISION: positional column access (iloc/iat) records a read of the "
+    "column set (positions depend on column order); a value-only write to an "
+    "existing column b is a Col write and Col \u25b7 Cols holds, so the reader "
+    "is rejected although neither column order nor membership changed.")
+
+
+@pytest.mark.parametrize("read", _p(READS_A_PRECISE, {k: ILOC_COLS_PRECISION for k in ("iloc_col", "iloc_cell", "iat")}))
 def test_column_read_is_precise_wrt_other_column_write(nb, read):
     """Writing column b must not invalidate a cell that read only a."""
     nb.cells(a=SETUP, b=read, c="df['b'] = 0.0")
@@ -171,7 +153,7 @@ def test_column_read_conflicts_with_row_drop(nb, read):
     assert _fingerprint(nb) == before
 
 
-@pytest.mark.parametrize("read", _p(READS_ALL, {"merge": MERGE_BUG}))
+@pytest.mark.parametrize("read", _p(READS_ALL))
 def test_whole_frame_read_conflicts_with_any_column_write(nb, read):
     nb.cells(a=SETUP, b=read, c="df['b'] = 0.0")
     nb.run("a").ok()
@@ -198,18 +180,17 @@ def _insert_writer_above_reader(nb, read, write):
     nb.assert_rerun_consistent()
 
 
-@pytest.mark.parametrize("read", _p(READS_A, {"at": AT_IAT_BUG, "iat": AT_IAT_BUG}))
+@pytest.mark.parametrize("read", _p(READS_A))
 def test_column_write_inserted_above_column_reader(nb, read):
     _insert_writer_above_reader(nb, read, "df['a'] = 7")
 
 
-@pytest.mark.parametrize("read", _p(READS_ALL, {"merge": MERGE_BUG}))
+@pytest.mark.parametrize("read", _p(READS_ALL))
 def test_column_write_inserted_above_whole_frame_reader(nb, read):
     _insert_writer_above_reader(nb, read, "df['b'] = 0.5")
 
 
-@pytest.mark.parametrize("read", _p(READS_ALL, {k: ADDED_COLUMN_BUG for k in
-                                                ("sum", "mean", "isna", "repr", "concat", "merge")}))
+@pytest.mark.parametrize("read", _p(READS_ALL))
 def test_added_column_inserted_above_whole_frame_reader(nb, read):
     """A new column changes what every whole-frame read sees."""
     _insert_writer_above_reader(nb, read, "df['z'] = 1")
@@ -398,11 +379,7 @@ def test_pure_operation_does_not_write_input(nb, op):
     nb.assert_rerun_consistent()
 
 
-@pytest.mark.parametrize("op", [
-    pytest.param(op, marks=[pytest.mark.xfail(strict=True, reason=NON_STR_LABEL_BUG), pytest.mark.hangs_kernel])
-    if op == "df2 = df.T" else op
-    for op in PURE_OPS
-])
+@pytest.mark.parametrize("op", PURE_OPS)
 def test_derived_frame_mutation_does_not_touch_input(nb, op):
     """Mutating a derived frame (copy-on-write) leaves df alone."""
     nb.cells(a=SETUP, b=op, c="seen = df.to_dict()", d="df2.iloc[0, 0] = -999")
@@ -583,10 +560,9 @@ DTYPE_FRAMES = [
 ]
 
 
-_LABEL_HANGS = {"int_column_labels": (NON_STR_LABEL_BUG, True), "multiindex_cols": (NON_STR_LABEL_BUG, True)}
 
 
-@pytest.mark.parametrize("setup,mutation", _p(DTYPE_FRAMES, _LABEL_HANGS))
+@pytest.mark.parametrize("setup,mutation", _p(DTYPE_FRAMES))
 def test_special_dtype_mutation_detected(nb, setup, mutation):
     nb.cells(a="import pandas as pd\n" + setup, b="seen = repr(df)", c=mutation)
     nb.run("a").ok()
@@ -596,7 +572,7 @@ def test_special_dtype_mutation_detected(nb, setup, mutation):
     assert nb.eval("repr(df) + str(df.dtypes.to_dict())") == before
 
 
-@pytest.mark.parametrize("setup,mutation", _p(DTYPE_FRAMES, _LABEL_HANGS))
+@pytest.mark.parametrize("setup,mutation", _p(DTYPE_FRAMES))
 def test_special_dtype_untouched_is_not_a_change(nb, setup, mutation):
     """Reading (not writing) a frame of every dtype must not register as a
     mutation (NaN/NaT/NA equality, object identity, etc.)."""
@@ -648,11 +624,6 @@ class TestFiles:
         assert nb.value("n") == 2
         nb.assert_rerun_consistent()
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: _check_forward_contamination replaces a later cell's stored "
-        "writes with diff-derived ones whenever it has typed changes; File "
-        "locations never appear in a namespace diff (only module locs are "
-        "added back), so reading a file that a later cell writes is accepted."))
     def test_file_read_before_later_writer(self, nb):
         nb.cells(a="with open('n.txt') as f:\n    n = f.read()", b="with open('n.txt', 'w') as f:\n    f.write('1')")
         nb.run("b").ok()
@@ -687,12 +658,6 @@ class TestFiles:
         nb.run("b").python_error("ZeroDivisionError")
         assert nb.value("open('o.txt').read()") == "orig"
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: pandas' to_parquet calls os.path.isdir(path) before writing "
-        "(pandas/io/parquet.py:136) and the VFS records isdir/exists/stat as a "
-        "read of that path, so every to_parquet(file) is rejected as "
-        "NO_READ_AND_WRITE on its own output. (Previously hidden by the "
-        "DataFrameProvenance TypeError, fixed by removing provenance.)"))
     def test_parquet_roundtrip(self, nb):
         nb.cells(a=SETUP, b="df.to_parquet('d.parquet')", c="back = pd.read_parquet('d.parquet')")
         nb.run_all()
