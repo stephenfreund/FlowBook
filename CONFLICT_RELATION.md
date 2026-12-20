@@ -281,15 +281,14 @@ Checkpoint diffs are idempotent: re-executing a structural operation (e.g., dele
 
 This replaces the previous `_inject_structural_writes()` approach, which used `DataFrameProvenance` stored in `df.attrs` to retroactively augment write sets. That method was removed because operation-time tracking is simpler and more reliable.
 
-### DataFrameProvenance (reporting only)
+### No per-frame provenance
 
-`DataFrameProvenance` still exists in `df.attrs['_flowbook_provenance']` for reporting purposes (e.g., showing which cell first created a column). However, it is **no longer used by the enforcer for conflict detection** — all conflict-relevant structural writes come from `TrackingData`.
+The `DataFrameProvenance` record that `_inject_structural_writes()` used was kept for a while "for reporting", but nothing read it, so it has been removed. All conflict-relevant structural writes come from `TrackingData`.
 
 **Code:**
 
 - Structural mutation recording: monkey patches in `kernel_support/column_tracking.py`
 - TrackingData → WriteLoc conversion: `tracking_to_writelocset()` in `kernel/change_detector.py`
-- Provenance class (reporting only): `DataFrameProvenance` in `kernel_support/column_provenance.py`
 
 ## Design Summary
 

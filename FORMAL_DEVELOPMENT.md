@@ -1036,33 +1036,18 @@ provenance-based injection.
   and added labels; `df.index = …` records an index mutation (`Rows(d)`)
 - `drop`: records column deletion and/or row mutation
 - `_set_axis`: records index mutation (when `axis == 0`, i.e., `df.index = ...`)
-- Inplace wrapper (`_wrap_inplace_for_provenance`): applied to `dropna`, `drop_duplicates`,
+- Inplace wrapper (`_wrap_inplace_structural`): applied to `dropna`, `drop_duplicates`,
   `reset_index`, `set_index`, `sort_index`, `sort_values`, `rename`, `fillna`, `replace` —
   checks row count, index identity, and dtypes before/after, records mutations as appropriate
 
-### 12.3 DataFrameProvenance (Reporting Only)
+### 12.3 No Per-Frame Provenance
 
-`DataFrameProvenance` still exists, in a side table keyed by frame identity, for reporting
-which cell first caused each structural effect, but it is no longer used for conflict
-detection. Structural conflicts are fully handled by the TrackingData-based WriteLocs
+Earlier versions also kept a `DataFrameProvenance` record per frame (which cell first
+created, deleted or retyped each column), first in `df.attrs` and later in a side table.
+Nothing read it after structural writes moved to operation-time `TrackingData`, so it
+was removed. Storing it in `attrs` had broken `to_parquet` and leaked into user code
+(AUDIT-19). Structural conflicts depend only on the TrackingData-based WriteLocs
 described above.
-
-**DataFrameProvenance fields:**
-
-| Field            | Type                | Tracks                                       |
-| ---------------- | ------------------- | -------------------------------------------- |
-| `col_origins`    | `{column: cell_id}` | Which cell first created each column         |
-| `col_deletions`  | `{column: cell_id}` | Which cell first deleted each column         |
-| `dtype_origins`  | `{column: cell_id}` | Which cell first changed each column's dtype |
-| `row_mutators`   | `set[cell_id]`      | Cells that mutated the row count             |
-| `index_mutators` | `set[cell_id]`      | Cells that mutated the index                 |
-
-**Storage:** Provenance lives in a module-level side table in `column_provenance.py`
-(`_SIDE_TABLE`: `id(df)` → weak reference + store), never in `df.attrs`. Storing it in
-`attrs` leaked into user-visible state: `df.attrs` listings, `to_parquet` (the object is
-not JSON-serializable) and `attrs` propagation (AUDIT-19). It follows object identity, so
-aliases share it and copies (including checkpoint restores) start without it. Nothing on
-the conflict-detection path reads it.
 
 ### 12.4 Formal Integration
 
@@ -1082,37 +1067,29 @@ These are the same predicates from §10 — no additional `Σ` parameter is need
 
 ### 12.5 Edge Cases
 
-| Case                              | Handling                                                                                                                                                    |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pd.read_csv()` → `df['x'] = 5`   | `record_var_write` sets all CSV columns to cell A. `record_column_write` sets `x` to cell C. WriteLoc for `x` correctly attributed to cell C only.          |
-| `df = df.merge(...)`              | New DataFrame → `record_var_write` creates fresh provenance. Prior provenance discarded.                                                                    |
-| Checkpoint restore                | Restored frames are new objects without provenance (reporting only; conflict detection does not use it).                                                    |
-| Cell movement/deletion            | Origin references cell_id of a moved/deleted cell. Predicates look up cell position — if not found, cell is skipped. Provenance becomes stale but harmless. |
-| Aliasing (`X = df`)               | Same object, same side-table entry → provenance shared. Correct.                                                                                            |
-| `df.assign(x=val)`                | Returns new DataFrame → `record_var_write` covers it.                                                                                                       |
-| Column deleted then recreated     | `record_column_delete` records deleter and clears col_origin. Next `record_column_write` sets new origin.                                                   |
-| Idempotent row mutation (re-exec) | `row_mutators` is a set — adding the same cell_id again is a no-op. Provenance persists correctly.                                                          |
-| `df.dropna(inplace=True)`         | Inplace wrapper detects row count change → `record_row_mutation`. Dtypes/index also checked.                                                                |
-| `df.index = new_idx`              | `_set_axis` patch (axis=0) → `record_index_mutation`.                                                                                                       |
-| `df['x'] = df['x'].astype(float)` | `__setitem__` dtype detection compares pre/post dtypes → `record_dtype_change`.                                                                             |
+| Case                              | Handling                                                                                                          |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `pd.read_csv()` → `df['x'] = 5`   | The binding cell writes `Var(df)`; the `__setitem__` hook records `Col(df, x)` for the second cell only.         |
+| `df = df.merge(...)`              | A rebinding: `Var(df)` write; no structural hooks fire on the old frame.                                         |
+| Checkpoint restore                | Nothing structural is stored on frames, so restored copies need no fix-up.                                       |
+| Idempotent row mutation (re-exec) | The diff is empty, but the hook records `row_mutations` again, so `Rows(d)` is in the write set every execution. |
+| `df.dropna(inplace=True)`         | Inplace wrapper detects the row-count change → `row_mutations`. Dtypes and index are also checked.               |
+| `df.index = new_idx`              | `_set_axis` patch (manager axis 1) → `index_mutations`.                                                          |
+| `df['x'] = df['x'].astype(float)` | `__setitem__` compares pre/post dtypes → `dtype_changes`.                                                        |
 
 ### 12.6 Implementation Map
 
 | Concept                        | Code Location                                                                                                                      |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Provenance class               | `DataFrameProvenance` in `kernel_support/column_provenance.py`                                                                     |
-| Provenance tracker             | `DataFrameProvenanceTracker` in `kernel_support/column_provenance.py`                                                              |
-| Provenance key                 | `PROVENANCE_KEY = '_flowbook_provenance'` in `kernel_support/column_provenance.py`                                                 |
 | Column write hook              | `__setitem__` patch in `kernel_support/column_tracking.py`                                                                         |
 | Column insert hook             | `insert` patch in `kernel_support/column_tracking.py`                                                                              |
 | Column delete hook             | `__delitem__` patch in `kernel_support/column_tracking.py`                                                                         |
 | Row mutation hook              | `.loc.__setitem__`, `drop`, inplace wrappers in `kernel_support/column_tracking.py`                                                |
 | Index mutation hook            | `_set_axis` patch in `kernel_support/column_tracking.py`                                                                           |
 | Dtype change hook              | `__setitem__` dtype detection in `kernel_support/column_tracking.py`                                                               |
-| Inplace wrapper                | `_wrap_inplace_for_provenance()` in `kernel_support/column_tracking.py`                                                            |
+| Inplace wrapper                | `_wrap_inplace_structural()` in `kernel_support/column_tracking.py`                                                                |
 | Var write hook                 | `TrackingDict.__setitem__` in `kernel_support/tracking.py`                                                                         |
 | cell_id threading              | `track_execution(cell_id=...)` in `kernel_support/tracking.py`                                                                     |
 | Tracking → WriteLoc conversion | `tracking_to_writelocset()` in `kernel/locations.py`                                                                               |
 | Write set storage              | `record_execution()` in `kernel/notebook_state.py`                                                                                 |
-| Unit tests                     | `kernel_support/tests/test_column_provenance.py`                                                                                   |
-| Integration tests              | `TestForwardContaminationStructuralRead`, `TestStructuralProvenanceIntegration` in `kernel/tests/test_reproducibility_enforcer.py` |
+| Integration tests              | `TestForwardContaminationStructuralRead`, `TestStructuralReexecutionIntegration` in `kernel/tests/test_reproducibility_enforcer.py` |
