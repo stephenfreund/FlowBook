@@ -213,6 +213,15 @@ NoWriteBelowRead(R, W, i)  ≝  Wᵢ ∩ R_{1..i-1} = ∅
 RecoverableMutation(W, i)  ≝  diff(preᵢ, Σ) ⊆ Wᵢ ∪ ColWᵢ
 ```
 
+- **NoReadAndWrite and the cell's own column writes (3.13)**: a `Cols(d)` read made
+  after the cell wrote column `c` of `d` observed that write, not `c`'s earlier
+  membership, so the pair `Col(d, c) ▷ Cols(d)` is not counted when `c` was written
+  before *every* `Cols(d)` read of `d` in the cell (`df['c'] = 1; df.head()` is
+  clean; `df.head(); df['c'] = 1` and `df['c'] = 1; df.head(); df['d'] = 2` are
+  not). Likewise `Cols(d) ▷ Cols(d)` is not counted when `d`'s column set or a
+  column dtype changed before every such read. Aliases of `d` get the intersection
+  over the reads they inherit. The read stays in Rᵢ for every other predicate.
+  Code: `_check_no_read_and_write`, `_expand_exemptions_with_aliases`.
 - **RecoverableMutation**: All mutations detected by the diff must be recoverable — either the variable was rebound (in Wᵢ) or the column was tracked (in ColWᵢ). In-place mutations not in either set are unrecoverable errors.
 
 **Refinement.** The supplement treats cell evaluation as a black box that writes only
@@ -413,7 +422,7 @@ Validity predicates are implemented inline within `check()`, following the [Inst
 
 | Supplement                | FORMAL_DEVELOPMENT.md | Code                                                                                                                                                                                                                                                                                                                                                             |
 | ------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| NoReadAndWrite(R, W, i)   | §3.2                  | `_check_no_read_and_write()` using typed `wlocs_conflict_rlocs()`                                                                                                                                                                                                                                                                                                |
+| NoReadAndWrite(R, W, i)   | §3.2                  | `_check_no_read_and_write()` using typed `write_conflicts_read()` minus the 3.13 pairs                                                                                                                                                                                                                                                                                                |
 | WriteAboveRead(R, W, i)   | §3.2                  | `_check_write_before_read()` (names: no exemption for names merely present in the store; only builtins, IPython history names and the ambient set) and `_uncovered_column_reads()` (column reads, via `NotebookState.frame_columns`: the columns come from the cell above that created the frame, identified by the frame each name held when that cell ran; a cell that only gives an existing frame another name, or displays it, vouches for no column); a `NameError` for a never-written name is reported as this violation by `_report_undefined_name()` in `flowbook_kernel.py` |
 | NoReadAboveWrite(R, W, i) | §3.2                  | `_check_forward_contamination()` in `check()`                                                                                                                                                                                                                                                                                                                    |
 | NoWriteBelowRead(R, W, i) | §3.2                  | `_check_backward_mutation_new()` in `check()`                                                                                                                                                                                                                                                                                                                    |
@@ -531,8 +540,15 @@ this as follows (`kernel_support/column_tracking.py`, `structural_tracking.py`,
   does not ask for an earlier writer. `d.loc[:, 'new'] = v` only writes.
 - Reading `_`, `__` or `___` is never a change of it: they are not checkpointed, and
   their writes come from tracking alone.
-- A `Cols(d)` read made after the cell has itself written a column (or the
-  column set) of `d` is not an input and is not recorded (3.13).
+- A `Cols(d)` read is recorded even after the cell has itself written columns
+  (or the column set) of `d`, so it counts for staleness and ordering: another
+  cell that adds a column to `d` still changes what `df['c'] = 1; df.head()`
+  shows. What the cell had written of `d` at every `Cols(d)` read is kept
+  (`structural_reads_post_col_writes`, `structural_reads_post_cols_write`), and
+  only NoReadAndWrite uses it (§3.2, 3.13).
+- `d.insert(loc, 'c', v)` reads `c` before writing it (it raises if `c` exists,
+  or adds a second copy with `allow_duplicates`): a rerun differs, so on its own it
+  is a NoReadAndWrite violation. If `c` is new the read is absent, as above.
 - `Var(x)` is recorded for names looked up but absent (`x in globals()`,
   `globals().get('x')`), for names used in `{x}`/`$x` expansion of magic
   arguments, for `__main__.x`, and for `_`, `__`, `___` (written by the

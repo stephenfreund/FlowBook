@@ -112,6 +112,24 @@ class TrackingData(BaseModel):
             "e.g., {'df': {'columns', 'shape'}, 'data[\"train\"]': {'describe'}}"
         ),
     )
+    structural_reads_post_col_writes: Dict[str, Set[str]] = Field(
+        default_factory=dict,
+        description=(
+            "For each DataFrame path with a Cols(d) read, the columns the cell "
+            "had already written at every such read (`df['c'] = 1; df.head()` "
+            "gives {'df': {'c'}}). Those reads observed the cell's own writes, so "
+            "NoReadAndWrite ignores Col(d, c) ▷ Cols(d) for them; the reads stay "
+            "in Rᵢ for every other predicate. FORMAL_DEVELOPMENT.md §3.2."
+        ),
+    )
+    structural_reads_post_cols_write: Set[str] = Field(
+        default_factory=set,
+        description=(
+            "DataFrame paths whose column set or a column dtype the cell had "
+            "already changed at every Cols(d) read of them. NoReadAndWrite "
+            "ignores Cols(d) ▷ Cols(d) for them. FORMAL_DEVELOPMENT.md §3.2."
+        ),
+    )
     row_mutations: Set[str] = Field(
         default_factory=set,
         description="Variable paths of DataFrames that had rows added or removed",

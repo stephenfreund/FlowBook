@@ -42,7 +42,7 @@ Usage:
 """
 
 from contextlib import contextmanager
-from typing import Dict, Generator, Optional, Set
+from typing import Any, Dict, Generator, Optional, Set
 
 import builtins
 import os
@@ -801,6 +801,17 @@ class TrackingDict(dict):
             v for v in self._column_tracker.resolve_cols_writes_to_paths()
             if v not in self._writes
         }
+        # What the cell had written of each frame at its Cols(d) reads, from
+        # both trackers (structural attributes; whole-frame readers)
+        from flowbook.kernel_support.column_tracking import meet_written
+        cols_read_after: Dict[str, Any] = {}
+        for notes in (self._structural_tracker.resolve_cols_read_after_to_paths(),
+                      self._column_tracker.resolve_cols_read_after_to_paths()):
+            for path, note in notes.items():
+                cols_read_after[path] = meet_written(cols_read_after.get(path), note)
+        post_col_writes = {p: set(n[0]) for p, n in cols_read_after.items()
+                           if p in struct_reads and n[0]}
+        post_cols_write = {p for p, n in cols_read_after.items() if p in struct_reads and n[1]}
 
         # Structural mutations: exclude variables that were wholly written
         # (their mutations are subsumed by the Var(x) write)
@@ -869,6 +880,8 @@ class TrackingDict(dict):
             absent_column_reads=self._column_tracker.resolve_absent_columns_to_paths(),
             column_writes={k: set(v) for k, v in self.column_writes.items()},
             structural_reads=struct_reads,
+            structural_reads_post_col_writes=post_col_writes,
+            structural_reads_post_cols_write=post_cols_write,
             row_mutations=row_muts,
             index_mutations=index_muts,
             dtype_changes=dtype_chg,
