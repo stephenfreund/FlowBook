@@ -303,14 +303,27 @@ def test_read_after_own_column_write_accepted(notebook, after):
 
 
 def test_row_apply_after_own_new_column_writes_accepted(notebook):
-    # hbvx shape: several row-wise applies, each adding a column
+    # hbvx shape: several row-wise applies, each adding a column; the lambdas
+    # use named columns, and isnull() reads the column set after the writes
+    s = notebook({"A": "import pandas as pd\ndfs = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})",
+                  "B": "dfs['x'] = dfs.apply(lambda r: r['a'] + r['b'], axis=1)\n"
+                       "dfs['z'] = dfs.apply(lambda r: r['a'] + r['x'], axis=1)\n"
+                       "dfs.isnull().sum()"})
+    s.run("A")
+    s.run("B")
+    assert not rejected(s, "B"), s.violations["B"]
+
+
+def test_whole_row_apply_between_own_column_writes_rejected(notebook):
+    # r.sum() reads the whole row, x included, before z is written: rerunning B
+    # alone sums the previous run's z too (z = [8, 12], then [16, 24])
     s = notebook({"A": "import pandas as pd\ndfs = pd.DataFrame({'a': [1, 2], 'b': [3, 4]})",
                   "B": "dfs['x'] = dfs.apply(lambda r: r['a'] + r['b'], axis=1)\n"
                        "dfs['z'] = dfs.apply(lambda r: r.sum(), axis=1)\n"
                        "dfs.isnull().sum()"})
     s.run("A")
     s.run("B")
-    assert not rejected(s, "B"), s.violations["B"]
+    assert s.violations["B"] == ["no_read_and_write"]
 
 
 def test_column_set_read_before_own_write_still_rejected(notebook):
