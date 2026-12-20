@@ -501,6 +501,31 @@ def _register_target_encoder_dispatch_if_needed():
 _stacking_dispatch_registered = False
 
 
+def _without_unset_tree_fields(obj, state_a, state_b):
+    """Two pickle states of obj's type; those of sklearn Trees without the bytes sklearn never sets.
+
+    sklearn sets a node's missing_go_to_left only if the node splits. In a leaf it is
+    whatever the memory held, so two fits on the same data differ there, although
+    nothing can read it (a leaf has no branch to take). Other states are returned as is.
+    """
+    cls = type(obj)
+    if cls.__name__ != "Tree" or not (cls.__module__ or "").startswith("sklearn.tree"):
+        return state_a, state_b
+    if not (isinstance(state_a, dict) and isinstance(state_b, dict)):
+        return state_a, state_b
+    nodes = [state_a.get("nodes"), state_b.get("nodes")]
+    for n in nodes:
+        names = getattr(getattr(n, "dtype", None), "names", None) or ()
+        if "missing_go_to_left" not in names or "left_child" not in names:
+            return state_a, state_b
+    if nodes[0].tobytes() == nodes[1].tobytes():  # nothing to clear: the usual, unchanged tree
+        return state_a, state_b
+    nodes = [n.copy() for n in nodes]
+    for n in nodes:
+        n["missing_go_to_left"][n["left_child"] == -1] = 0
+    return {**state_a, "nodes": nodes[0]}, {**state_b, "nodes": nodes[1]}
+
+
 def _is_sklearn_stacking_estimator(x) -> bool:
     """Check if x is a sklearn StackingRegressor or StackingClassifier.
 
@@ -1077,6 +1102,10 @@ class Diff:
         # (id_a, id_b) pairs compared by value after an aliasing mismatch, so a
         # cyclic structure reached through mismatched aliases still terminates.
         self._compared_pairs = set()
+        # Every object whose id is in the maps or pairs above. Some exist only for
+        # the comparison (the __getstate__ of a sklearn Tree): freed, their address
+        # would go to a later temporary, which would then look already compared.
+        self._compared_objects = []
         # Accumulated warnings for WARN mode
         self._warnings: List[str] = []
 
@@ -1164,6 +1193,7 @@ class Diff:
         self.id_map_b = {}
         self.next_canonical_id = 0
         self._compared_pairs = set()
+        self._compared_objects = []
         self._warnings = []  # Reset warnings
 
         # Reset profiling stats if profiling is enabled
@@ -1227,6 +1257,12 @@ class Diff:
             log(f"[diff profile] Total diff time: {total_elapsed*1000:.2f}ms "
                 f"({len(common_vars & keys_to_include)} variables compared)")
             _profile_stats.log_summary()
+
+        # The maps hold ids of the kept objects: drop them together
+        self.id_map_a = {}
+        self.id_map_b = {}
+        self._compared_pairs = set()
+        self._compared_objects = []
 
         return MemoryCheckpointDiffResult(differences=differences, warnings=list(self._warnings))
 
@@ -1392,6 +1428,7 @@ class Diff:
                 if pair in self._compared_pairs:
                     return None
                 self._compared_pairs.add(pair)
+                self._compared_objects += (val_a, val_b)
             else:
                 # Register these objects with the same canonical ID
                 # We do this before comparing to handle circular references
@@ -1399,6 +1436,7 @@ class Diff:
                 self.next_canonical_id += 1
                 self.id_map_a[id_a] = canonical_id
                 self.id_map_b[id_b] = canonical_id
+                self._compared_objects += (val_a, val_b)
                 registered_ids = True  # Mark that we registered these IDs
 
         # Type checking
@@ -4260,6 +4298,7 @@ class Diff:
                 except Exception:
                     state_a = state_b = None
                 if state_a is not None or state_b is not None:
+                    state_a, state_b = _without_unset_tree_fields(val_a, state_a, state_b)
                     return self._compare_values(state_a, state_b, f"{path}(__getstate__)")
             try:
                 if val_a != val_b:
