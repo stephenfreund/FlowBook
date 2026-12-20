@@ -576,3 +576,36 @@ def test_indexer_reads_the_column_it_returns(notebook, read):
     s.run("B")
     s.run("C")
     assert rejected(s, "C")
+
+
+@pytest.mark.parametrize("create", [
+    "d.loc[d['x'] > 1, 'g'] = 1",
+    "for v in (1, 2):\n    d.loc[d['x'] == v, 'g'] = v",
+    "d.loc[d['x'] > 1, ['g', 'h']] = 1",
+    "d.at[0, 'g'] = 1",
+])
+def test_creating_a_column_by_rows_reads_only_that_column(notebook, create):
+    s = notebook({"A": _FRAMES, "B": create, "C": "d['new'] = 1"})
+    s.run("A")
+    s.run("B")
+    assert s.violations["B"] == ["no_read_and_write"]
+    s = notebook({"A": _FRAMES, "B": "d['g'] = 0.0\nd['h'] = 0.0\n" + create, "C": "d['new'] = 1"})
+    for c in "ABC":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+
+
+def test_creating_a_whole_column_with_loc_reads_nothing(notebook):
+    s = notebook({"A": _FRAMES, "B": "d.loc[:, 'g'] = 1", "C": "d['new'] = 1", "D": "r = d['g'].sum()"})
+    for c in "ABCD":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+
+
+def test_reading_underscore_is_not_a_change_of_it(notebook):
+    s = notebook({"A": "_ = [1, 2, 3]", "B": "x = _[0]", "C": "print(_)", "D": "y = _[1]", "E": "_ = 5"})
+    for c in "ABCD":
+        s.run(c)
+        assert not rejected(s, c), s.violations[c]
+    s.run("E")
+    assert rejected(s, "E")

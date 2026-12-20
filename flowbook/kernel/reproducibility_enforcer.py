@@ -277,7 +277,7 @@ from flowbook.kernel.locations import (
     write_conflicts_read,
     wlocs_conflict_rlocs, wlocs_conflict_wlocs,
     write_conflicts_write, write_covers_write,
-    tracking_to_readlocset, tracking_to_writelocset,
+    get_qualifier, tracking_to_readlocset, tracking_to_writelocset,
     readlocset_to_list, writelocset_to_list,
 )
 from flowbook.util.output import output, timer
@@ -1485,6 +1485,9 @@ class ReproducibilityEnforcer:
                     v for v in accessed_vars
                     if not isinstance(_ns_get(namespace, v), types.ModuleType)
                 }
+            # Nor are _, __ and ___: reading one is not a change of it. Their
+            # writes come from tracking.
+            accessed_vars -= _DISPLAY_NAMES - set(tracking.writes)
             keys_to_include = _expand_with_deep_aliases(accessed_vars, pre_checkpoint)
 
             # Safety-net logging: check if aliases are already unified by StableIdMap
@@ -1879,7 +1882,12 @@ class ReproducibilityEnforcer:
         above = self._cell_order[:max(cell_position, 0)]
 
         below = self._cell_order[cell_position + 1:]
+        absent = {(loc_id, c) for var, cols in (tracking.absent_column_reads or {}).items()
+                  for loc_id in [getattr(get_qualifier(var, namespace, self._stable_map), "loc_id", var)]
+                  for c in cols}
         for r in col_reads:
+            if (getattr(r.qualifier, "loc_id", r.qualifier), r.name) in absent:
+                continue  # created by this cell
             if any(write_conflicts_read(w, r) for j in below for w in self._writes_of(j, namespace)):
                 continue  # reported as NoReadAboveWrite
             for pos in range(len(above) - 1, -1, -1):

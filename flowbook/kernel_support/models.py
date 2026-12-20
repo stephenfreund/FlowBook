@@ -86,6 +86,14 @@ class TrackingData(BaseModel):
             "variable for WriteAboveRead."
         ),
     )
+    absent_column_reads: Dict[str, Set[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Columns in column_reads_before_writes that did not exist when read "
+            "(d.loc[rows, 'new'] = v creates them), keyed by variable path. Reads "
+            "for NoReadAndWrite, staleness and ordering, not for WriteAboveRead."
+        ),
+    )
     column_reads_before_writes: Dict[str, Set[str]] = Field(
         default_factory=dict,
         description="DataFrame columns read before written, keyed by variable path",

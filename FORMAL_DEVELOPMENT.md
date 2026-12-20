@@ -522,6 +522,12 @@ this as follows (`kernel_support/column_tracking.py`, `structural_tracking.py`,
   unless the columns are given as labels: positions, slices, masks, callables and
   row-only keys depend on which columns `d` has (`_indexer_reads`). What pandas
   looks up internally is not recorded (`StructuralAccessTracker._patch_indexers`).
+- A row-wise update that creates a column (`d.loc[rows, 'new'] = v`, `d.at[i, 'new']`)
+  reads and writes that column, not `Cols(d)`: on a rerun the other rows keep their
+  values. The read is recorded as absent (`absent_column_reads`), so WriteAboveRead
+  does not ask for an earlier writer. `d.loc[:, 'new'] = v` only writes.
+- Reading `_`, `__` or `___` is never a change of it: they are not checkpointed, and
+  their writes come from tracking alone.
 - A `Cols(d)` read made after the cell has itself written a column (or the
   column set) of `d` is not an input and is not recorded (3.13).
 - `Var(x)` is recorded for names looked up but absent (`x in globals()`,

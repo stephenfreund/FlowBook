@@ -434,6 +434,9 @@ class ColumnAccessTracker:
         # d.loc[rows, cols], d.groupby(k)[cols].mean()): the list
         # fixes their column set, so reading it is not a read of the source's.
         self._columns_chosen: Set[int] = set()
+        # Frame key -> columns read while they did not exist (created by a
+        # row-wise update, d.loc[rows, 'new'] = v)
+        self._absent_columns_by_id: Dict[int, Set[str]] = {}
         # Frame key -> depth: reads of these frames are not recorded (pandas
         # internals of attribute assignment, eval/query, row-wise apply),
         # although writes still are
@@ -587,6 +590,23 @@ class ColumnAccessTracker:
                     mapped |= {str(col)} if str(col) in src_cols else set(src_cols)
                 if mapped:
                     self.record_read(src_id, mapped, seen)
+
+    def record_update_read(self, df, columns: Iterable[str]) -> None:
+        """The read part of updating some rows of ``columns``. A column the
+        update creates is read too (on a rerun, the rows not selected keep
+        their values), but as absent: no earlier cell has to define it."""
+        df_id = self.key(df)
+        existing = {str(c) for c in df.columns}
+        self.record_read(df_id, [c for c in columns if c in existing])
+        if ColumnAccessTracker._suspended or df_id in self._suppressed_ids:
+            return
+        new = {c for c in columns if c not in existing} - self._writes_by_id[df_id]
+        if new:
+            self._reads_by_id[df_id] |= new
+            self._absent_columns_by_id.setdefault(df_id, set()).update(new)
+
+    def resolve_absent_columns_to_paths(self) -> Dict[str, Set[str]]:
+        return {self._id_to_path[k]: set(v) for k, v in self._absent_columns_by_id.items() if k in self._id_to_path}
 
     def wrote_columns(self, df) -> bool:
         """Has this cell already written a column, or the column set, of ``df``?"""
@@ -772,6 +792,7 @@ class ColumnAccessTracker:
         self._cols_writes_by_id.clear()
         self._derived.clear()
         self._columns_chosen.clear()
+        self._absent_columns_by_id.clear()
         self._suppressed_ids.clear()
 
         # Reset cudf tracking state (all cudf logic in cudf_compat)
@@ -953,13 +974,15 @@ class ColumnAccessTracker:
                 if tracker is not None:
                     df = loc_indexer.obj
                     if isinstance(df, pd.DataFrame):
-                        if _indexer_reads(key, df, positional=False)[1]:
-                            tracker.record_cols_read(df)
                         columns, elementwise = _setitem_target(key, df, _extract_columns_from_loc_key)
+                        labels = _assigned_labels(key)
+                        if labels is not None:
+                            columns = labels
+                        elif _indexer_reads(key, df, positional=False)[1]:
+                            tracker.record_cols_read(df)
                         if columns:
                             if elementwise:
-                                existing = {str(c) for c in df.columns}
-                                tracker.record_read(tracker.key(df), [c for c in columns if c in existing])
+                                tracker.record_update_read(df, columns)
                             tracker.record_write(tracker.key(df), columns)
                         if tracker._cell_id is not None:
                             pre_len = len(df)
@@ -1418,8 +1441,7 @@ class ColumnAccessTracker:
                                         col = None
                                 if col is not None:
                                     k = tracker.key(df)
-                                    if str(col) in {str(c) for c in df.columns}:
-                                        tracker.record_read(k, [str(col)])
+                                    tracker.record_update_read(df, [str(col)])
                                     tracker.record_write(k, [str(col)])
                             del df
                         return orig(indexer, key, value)
@@ -1571,6 +1593,21 @@ def _called_by_pandas() -> bool:
             return module.startswith('pandas.')
         frame = frame.f_back
     return False
+
+
+def _assigned_labels(key) -> Optional[list]:
+    """Column labels named by the key of ``df.loc[key] = v``, or None if it
+    selects columns another way (slice, mask, callable, rows only). The labels
+    need not exist yet: the assignment creates them."""
+    if not isinstance(key, tuple) or len(key) != 2:
+        return None
+    columns = key[1]
+    if isinstance(columns, (list, pd.Index, np.ndarray)):
+        labels = [_column_label_strings(c) for c in columns]
+        return [c for label in labels for c in label] if all(labels) else None
+    if isinstance(columns, slice) or callable(columns):
+        return None
+    return _column_label_strings(columns) or None
 
 
 def _record_indexer_getitem(indexer, key, positional: bool) -> None:

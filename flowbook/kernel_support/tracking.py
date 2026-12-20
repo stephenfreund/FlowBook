@@ -852,6 +852,7 @@ class TrackingDict(dict):
             rebound=set(k for k in kept_writes
                         if self._real_ns.get(k, _UNBOUND) is not self._prev_bindings.get(k, _UNBOUND)),
             column_reads_before_writes=column_rbw,
+            absent_column_reads=self._column_tracker.resolve_absent_columns_to_paths(),
             column_writes={k: set(v) for k, v in self.column_writes.items()},
             structural_reads=struct_reads,
             row_mutations=row_muts,
