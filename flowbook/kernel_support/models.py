@@ -51,8 +51,8 @@ class TrackingData(BaseModel):
     rebound_same: Set[str] = Field(
         default_factory=set,
         description=(
-            "Subset of writes that rebound a name to the identical module object "
-            "it already held (a re-executed import). Recorded by TrackingDict; the "
+            "Subset of writes that rebound a name to the identical module, class "
+            "or function it already held (a re-executed import). Recorded by TrackingDict; the "
             "enforcer decides whether such a write is dropped (an earlier cell is "
             "the importer), kept as idempotent (this cell re-ran), or real."
         ),

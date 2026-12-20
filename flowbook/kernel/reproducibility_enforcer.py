@@ -1004,7 +1004,8 @@ class ReproducibilityEnforcer:
             pre_checkpoint, rebound=rebound,
         )
 
-        # Module rebindings to the identical object (a re-executed import):
+        # Module, class and function rebindings to the identical object (a
+        # re-executed import):
         #   - an earlier cell already writes the name → not a write of this
         #     cell at all (that cell is the importer; nothing changed);
         #   - this cell was the recorded writer → still its write for the

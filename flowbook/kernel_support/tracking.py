@@ -131,6 +131,11 @@ _NOT_DIRTY = object()  # sentinel: the raw storage adds nothing to _real_ns for 
 _RAW_PERSISTENT = ("__name__", "__builtins__")
 
 
+# Values whose identity is their whole binding: rebinding a name to the identical
+# one (a re-executed `from m import name`) is not a write (see is_noop_rebinding).
+_IMPORT_IDENTITY_TYPES = (type, types.FunctionType, types.BuiltinFunctionType)
+
+
 def imports_tracked() -> bool:
     """Module bindings participate in read/write tracking unless FLOWBOOK_TRACK_IMPORTS=0."""
     return os.environ.get("FLOWBOOK_TRACK_IMPORTS", "1") != "0"
@@ -833,15 +838,21 @@ class TrackingDict(dict):
 
         def is_noop_rebinding(name: str) -> bool:
             # `import pandas as pd` re-executed rebinds pd to the very same
-            # module object. Reported in rebound_same; the enforcer classifies
-            # it against the notebook's recorded writers (see check()).
+            # module object, and `from sklearn.preprocessing import LabelEncoder`
+            # re-executed rebinds the name to the very same class. Reported in
+            # rebound_same; the enforcer classifies it against the notebook's
+            # recorded writers (see check()). Classes and functions count as
+            # well as modules: their binding is all an import changes (state
+            # inside a class is checkpointed or a stated limit either way), so
+            # an earlier reader cannot observe the rebinding. Other values are
+            # left alone: `x = x` on a mutable object stays a write.
             value = self._real_ns.get(name, _UNBOUND)
             prev = self._prev_bindings.get(name, _UNBOUND)
-            return (
-                track_imports
-                and isinstance(value, types.ModuleType)
-                and prev is value
-            )
+            if prev is not value:
+                return False
+            if isinstance(value, types.ModuleType):
+                return track_imports
+            return isinstance(value, _IMPORT_IDENTITY_TYPES)
 
         kept_writes = set(k for k in self._writes if keep(k))
         return TrackingData(
