@@ -754,3 +754,38 @@ class TestHistoryReadBlock:
         code = compile("ns['In']", "<cell>", "eval")
         with pytest.raises(HistoryReadError):
             eval(code, {"__name__": "IPythonish", "ns": td})
+
+
+class TestAbsentReads:
+    """A lookup of an unbound name is an absent read, whether or not the cell
+    binds the name afterwards (`try: x / except NameError: x = 0`)."""
+
+    @staticmethod
+    def _td():
+        td = TrackingDict({"y": 1})
+        td.reset_tracking()
+        td.begin_mirror()
+        return td
+
+    def test_absent_then_bound_is_absent_read(self):
+        td = self._td()
+        with pytest.raises(KeyError):
+            td["x"]
+        td["x"] = 0
+        data = td.get_tracking_data()
+        assert "x" in data.reads_before_writes
+        assert "x" in data.absent_reads
+        assert "x" in data.writes
+
+    def test_absent_and_still_unbound_is_absent_read(self):
+        td = self._td()
+        assert td.get("x") is None
+        assert "x" in td.get_tracking_data().absent_reads
+
+    def test_present_read_is_not_absent(self):
+        td = self._td()
+        _ = td["y"]
+        td["y"] = 2
+        data = td.get_tracking_data()
+        assert "y" in data.reads_before_writes
+        assert "y" not in data.absent_reads

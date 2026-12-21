@@ -80,10 +80,12 @@ class TrackingData(BaseModel):
     absent_reads: Set[str] = Field(
         default_factory=set,
         description=(
-            "Names in reads_before_writes that were looked up while unbound and are "
-            "still unbound after the cell (failed lookup, membership test). They "
-            "are reads for staleness and ordering, but not reads of a defined "
-            "variable for WriteAboveRead."
+            "Names in reads_before_writes that were looked up while unbound, before "
+            "the cell bound them, if it did (failed lookup, membership test). They "
+            "are reads for staleness and ordering (NoReadAboveWrite), but not reads "
+            "of a defined variable for WriteAboveRead, and NoReadAndWrite does not "
+            "pair them with the cell's own binding (`try: x / except NameError: "
+            "x = 0`): a fresh run with no writer above takes the same path."
         ),
     )
     absent_column_reads: Dict[str, Set[str]] = Field(

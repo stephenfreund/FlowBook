@@ -241,20 +241,53 @@ def test_try_name_error_default_when_defined_only_reads(nb):
     assert nb.value("z") == 5
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRECISION: the failed lookup of x is now recorded as a read, so the "
-    "try/except-NameError default idiom is rejected on its first run "
-    "(NO_READ_AND_WRITE + WRITE_BEFORE_READ) although a fresh rerun takes the "
-    "same path. Sound but rejects a common idiom."))
 def test_try_name_error_default_when_undefined(nb):
     """With x undefined the handler binds x; a fresh-kernel rerun takes the
-    same path, so the cell is reproducible and should be accepted."""
-    r = nb.run("b", TRY_DEFAULT).ok()
-    assert {"x", "z"} <= r.write_vars and "x" not in r.read_vars
-    # Once x exists, rerunning the cell now *reads* x — and still passes,
-    # because its own earlier write is not an upstream dependency.
-    r2 = nb.run("b")
-    assert r2.status == "ok" or r2.rejected_flag, r2.describe()
+    same path, so the cell is reproducible and is accepted (fixed P3)."""
+    nb.cells(b=TRY_DEFAULT)
+    r = nb.run("b").ok()
+    assert {"x", "z"} <= r.write_vars
+    # The failed lookup stays a read, for staleness and ordering.
+    assert "x" in r.read_vars
+    assert nb.value("z") == 0
+    nb.assert_rerun_consistent()
+    # A second run reads the x its first run bound, which no cell above writes.
+    nb.run("b").rejected(WBR)
+    assert nb.value("z") == 0
+
+
+def test_try_name_error_default_goes_stale_when_x_is_bound_above(nb):
+    nb.cells(b=TRY_DEFAULT)
+    nb.run("b").ok()
+    nb.cells(a="x = 5")
+    nb.set_order(["a", "b"])
+    nb.run("a").ok()
+    assert "b" in nb.stale()
+    nb.run("b").ok()
+    assert nb.value("z") == 5
+    # b no longer binds x, so a (the last writer of x above b) is stale too
+    # (BackwardStale); rerunning it settles the notebook.
+    nb.run_stale()
+    assert nb.value("z") == 5
+    nb.assert_rerun_consistent()
+
+
+def test_try_name_error_default_with_writer_below_is_rejected(nb):
+    """A cell below that binds x changes the path a top-down run takes."""
+    nb.cells(b=TRY_DEFAULT, c="x = 5")
+    nb.run("c").ok()
+    nb.run("b", "del x").ok()
+    nb.run("b", TRY_DEFAULT).rejected(NRBW)
+
+
+def test_absent_lookup_then_binding_with_read_of_value_is_rejected_on_rerun(nb):
+    """`x = globals().get('x', 0) + 1` is accepted once; a second run reads the
+    bound x and writes it again (NoReadAndWrite)."""
+    nb.cells(b="x = globals().get('x', 0) + 1")
+    nb.run("b").ok()
+    nb.assert_rerun_consistent()
+    nb.run("b").rejected_any(NRW, WBR)
+    assert nb.value("x") == 1
 
 
 # =============================================================================

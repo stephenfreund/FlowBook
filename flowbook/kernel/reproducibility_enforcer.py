@@ -1994,6 +1994,12 @@ class ReproducibilityEnforcer:
         and setting an attribute) is not counted when c is still a column after
         the cell: a rerun's lookup finds it too
         (TrackingData.column_membership_reads).
+
+        A Var(x) read that found x unbound before the cell bound it
+        (``try: x / except NameError: x = 0``, TrackingData.absent_reads) is not
+        paired with the cell's Var(x) write: a fresh run with no writer of x
+        above takes the same path, and a second run reads the bound x, which
+        this check (if the cell writes x again) or WriteAboveRead rejects.
         """
         R_i = tracking_to_readlocset(tracking, namespace, self._stable_map)
         W_i = compute_cell_write_locs(tracking, None, namespace, self._stable_map)
@@ -2001,9 +2007,15 @@ class ReproducibilityEnforcer:
         post_col_writes = tracking.structural_reads_post_col_writes or {}
         post_cols_write = tracking.structural_reads_post_cols_write or set()
         membership_reads = tracking.column_membership_reads or {}
+        absent = tracking.absent_reads or set()
 
         def counted(w: WriteLoc, r: ReadLoc) -> bool:
             if r.type == ReadLocType.COLUMN and r.name in membership_reads.get(r.var_name(), ()):
+                return False
+            if r.type == ReadLocType.VAR and r.name in absent:
+                # The read saw x unbound and the cell then bound it: a fresh
+                # run with no writer above sees x unbound too. A second run
+                # reads the bound x, which this check or WriteAboveRead rejects.
                 return False
             if r.type == ReadLocType.COLS:
                 if w.type == WriteLocType.COL and w.name in post_col_writes.get(r.name, ()):
@@ -2012,7 +2024,7 @@ class ReproducibilityEnforcer:
                     return False
             return write_conflicts_read(w, r)
 
-        if post_col_writes or post_cols_write or membership_reads:
+        if post_col_writes or post_cols_write or membership_reads or absent:
             conflicting = frozenset(w for w in W_i if any(counted(w, r) for r in R_i))
         else:
             conflicting = wlocs_conflict_rlocs(W_i, R_i)

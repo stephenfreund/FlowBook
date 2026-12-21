@@ -882,8 +882,9 @@ class TrackingDict(dict):
         kept_writes = set(k for k in self._writes if keep(k))
         return TrackingData(
             reads_before_writes=set(k for k in self._reads_before_writes if keep(k)),
-            absent_reads=set(k for k in self._absent_reads
-                             if keep(k) and k not in self._real_ns),
+            # Looked up while unbound, before the cell bound the name (if it
+            # did): a fresh run with no writer above makes the same lookup.
+            absent_reads=set(k for k in self._absent_reads if keep(k)),
             writes=kept_writes,
             rebound_same=set(k for k in kept_writes if is_noop_rebinding(k)),
             # Names now bound to a different object than before the cell (identity:

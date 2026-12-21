@@ -225,6 +225,13 @@ RecoverableMutation(W, i)  ≝  diff(preᵢ, Σ) ⊆ Wᵢ ∪ ColWᵢ
   decides between assigning the column and setting an attribute) is not counted
   while `c` is still a column when the cell ends (`column_membership_reads`): a rerun
   takes the same branch. It stays in Rᵢ for the other predicates.
+  Likewise a `Var(x)` read that found `x` unbound before the cell bound it
+  (`try: x / except NameError: x = 0`, `x = globals().get('x', 0)`;
+  `absent_reads`) is not paired with the cell's own `Var(x)` write, and
+  WriteAboveRead does not ask for a writer above. A fresh run with no writer of `x`
+  above takes the same path. A second run reads the bound `x`, which NoReadAndWrite
+  (if the cell writes `x` again) or WriteAboveRead rejects. The read stays in Rᵢ for
+  NoReadAboveWrite and staleness: a cell that binds `x` changes the path.
   Code: `_check_no_read_and_write`, `_expand_exemptions_with_aliases`.
 - **RecoverableMutation**: All mutations detected by the diff must be recoverable — either the variable was rebound (in Wᵢ) or the column was tracked (in ColWᵢ). In-place mutations not in either set are unrecoverable errors.
 
@@ -554,7 +561,7 @@ this as follows (`kernel_support/column_tracking.py`, `structural_tracking.py`,
   or adds a second copy with `allow_duplicates`): a rerun differs, so on its own it
   is a NoReadAndWrite violation. If `c` is new the read is absent, as above.
 - `Var(x)` is recorded for names looked up but absent (`x in globals()`,
-  `globals().get('x')`), for names used in `{x}`/`$x` expansion of magic
+  `globals().get('x')`, a caught `NameError`; `absent_reads`, see §3.2), for names used in `{x}`/`$x` expansion of magic
   arguments, for `__main__.x`, and for `_`, `__`, `___` (written by the
   displayhook). `_N`, `_iN`, `In`, `Out` are blocked with an error (T4–T7).
 - A configuration magic (`%matplotlib <backend>`, `%config`, `%load_ext`, …)

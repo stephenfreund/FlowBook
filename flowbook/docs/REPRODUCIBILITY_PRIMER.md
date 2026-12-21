@@ -60,6 +60,11 @@ kernel.
 **Example violation**: `train = pd.concat([train, extra])` — each re-run appends
 more rows to `train`.
 
+A cell that only finds a name unbound before binding it
+(`try: x` / `except NameError: x = 0`) is accepted: a top-to-bottom rerun finds
+`x` unbound too. Running the cell a second time reads the `x` it bound, and that
+run is rejected.
+
 ### 2. WriteAboveRead
 
 > Every variable a cell reads must have been written by an earlier cell:

@@ -11,9 +11,10 @@ and keep the test as a regression test.
 
 The suite was first written against `main` (`7f20bd4`) and found 22 issues.
 `submission-v3` fixes 16 of them, and their tests now pass as regression
-tests; see the end of this report. The only change made outside the tests is
-the removal of the unused `DataFrameProvenance` tracking (see "Provenance
-removal" below).
+tests; see the end of this report. Outside the tests, this branch removes the
+unused `DataFrameProvenance` tracking (see "Provenance removal" below). It
+also fixes findings #1–#6 and P3, one commit each (see "Fixed on this
+branch").
 
 ## How the suite works
 
@@ -50,7 +51,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **786 passed, 9 xfailed**.
+On this branch: **790 passed, 8 xfailed**.
 
 ---
 
@@ -60,7 +61,6 @@ On this branch: **786 passed, 9 xfailed**.
 |---|---|---|
 | P1 | Precision | `iloc`/`iat` reads conflict with value writes to *other* columns |
 | P2 | Precision | `df.shape[0]` conflicts with any in-place column value write |
-| P3 | Precision | The `try: x / except NameError: x = …` default idiom is rejected |
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
@@ -115,19 +115,6 @@ is blocked on it.
 
 **Test.** `test_pandas.py::test_row_structure_read_unaffected_by_value_write[nrows]`
 
-### P3. `try: x / except NameError: x = 0` is rejected
-
-On its first run, with `x` undefined, the cell is rejected with
-NoReadAndWrite plus WriteBeforeRead, because the failed lookup of `x` is now
-recorded as a read. A fresh rerun takes the same path, so the cell is
-reproducible.
-
-**Proposed:** record a failed lookup as a read only for NoReadBeforeWrite
-and staleness. A later writer of `x` really would change the path taken. Do
-not count it for NoReadAndWrite or WriteBeforeRead.
-
-**Test.** `test_variables.py::test_try_name_error_default_when_undefined`
-
 ---
 
 ## Limitations (documented; strict xfails labelled `LIMITATION`)
@@ -153,6 +140,7 @@ not count it for NoReadAndWrite or WriteBeforeRead.
 | 4 | Underscore-prefixed user variables were never tracked, checkpointed or rolled back | `is_valid_variable_name` excludes only IPython bookkeeping names (`_`, `__`, `___`, `_N`, `_i`, `_ii`, `_iii`, `_iN`, `_ih`/`_oh`/`_dh`, `_exit_code`), dunders and `_flowbook*`; other `_name`s are ordinary variables | `test_variables.py::test_underscore_variable_*`, `test_memory_checkpoint_edge_cases.py::test_underscore_user_variables_are_valid`, `test_column_tracking.py::test_underscore_user_variable_is_walked` |
 | 5 | `%who` (and other inspector magics) was rejected with `HistoryReadError` | `TrackingDict._check_blocked` blocks history reads (`In`, `Out`, `_3`, ...) only when the lookup comes from the cell's own code, not from IPython's (`_read_by_ipython`); the magic still reads the variables it lists | `TestMagics::test_who_magic_runs_and_reads_the_variables_it_lists`, `test_tracking.py::TestHistoryReadBlock` |
 | 6 | Imports were not rolled back when a cell raised | The error and timeout paths call `rollback_module_bindings` before restoring the checkpoint, as the rejection path already did | `test_variables.py::test_failed_import_rolls_back_and_writes_nothing`, `test_failed_cell_restores_rebound_module` |
+| P3 | The `try: x / except NameError: x = 0` default idiom was rejected (NoReadAndWrite + WriteBeforeRead) | `absent_reads` now covers names looked up while unbound before the cell bound them; NoReadAndWrite does not pair such a `Var(x)` read with the cell's own write, and WriteAboveRead already exempts it. It still counts for NoReadAboveWrite and staleness. A second run reads the bound `x` and is rejected | `test_variables.py::test_try_name_error_default_*`, `test_absent_lookup_then_binding_with_read_of_value_is_rejected_on_rerun`, `test_tracking.py::TestAbsentReads` |
 
 ---
 
@@ -212,9 +200,9 @@ Four tests were adjusted to `submission-v3`'s intended behaviour:
 - The positional-read precision cases (P1) and the failed-lookup idiom (P3)
   became strict xfails.
 
-## Suggested order of work
+## Remaining work
 
-1. **#1**: data loss on rollback.
-2. **#5**: a common magic now errors.
-3. **#2, #3, #4**: silent violations of the rerun guarantee.
-4. **#6** and the precision items.
+1. **P1/P2**: needs the top-down "does this write add a column?" decision
+   described under P1. It is a design change to how stored write sets meet
+   ▷, not a matrix edit.
+2. **L1–L4**: documented limitations, outside the namespace model.
