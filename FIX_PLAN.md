@@ -40,7 +40,7 @@ Size key: **S** < ½ day · **M** ½–2 days · **L** > 2 days.
 
 - D5: the `test` job runs `pytest flowbook -n auto -m "not serial"` and then `-m serial`; the lint job runs
   `jlpm test`; `workflow_dispatch` added. Locally: 4538 passed, 77 xfailed; serial: 5 passed.
-- D6: `mcp>=1.2,<2`.
+- D6: `mcp>=1.2,<2`; later ported to the 2.x API (`MCPServer`), extra now `mcp>=2,<3`.
 - D7: a `serial` pytest marker instead of a separate job (the two memory/load-sensitive classes). The
   timings file stays shared, but each write is a locked read-merge-write (`fcntl.flock`), so concurrent
   kernels keep valid JSON and every entry (`flowbook/util/tests/test_timings_file.py`).

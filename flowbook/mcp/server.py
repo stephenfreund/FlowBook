@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.mcpserver import Context, MCPServer
 
 from flowbook.mcp.session import (
     NotebookSession,
@@ -145,7 +145,7 @@ def _logged_tool(fn):
 
 
 @asynccontextmanager
-async def lifespan(server: FastMCP):
+async def lifespan(server: MCPServer):
     """Manage a single NotebookSession for the server's lifetime."""
     session = NotebookSession()
     try:
@@ -154,7 +154,7 @@ async def lifespan(server: FastMCP):
         session.close()
 
 
-mcp = FastMCP(
+mcp = MCPServer(
     "flowbook",
     instructions=(
         "FlowBook MCP server for Jupyter notebook reproducibility analysis. "

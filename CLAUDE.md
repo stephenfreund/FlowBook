@@ -309,7 +309,7 @@ Commands are auto-discovered by the registry from `flowbook/server/commands/`.
 
 Exposes notebook reproducibility analysis as MCP tools for AI clients (e.g., Claude Code). 32 tools organized into core, algorithmic refactoring, and logging categories (count `@mcp.tool()` in `flowbook/mcp/server.py` when updating this number).
 
-- `server.py` - FastMCP server with `@_logged_tool` decorator for automatic event logging
+- `server.py` - MCP server (`MCPServer`, mcp 2.x) with `@_logged_tool` decorator for automatic event logging
 - `session.py` - `NotebookSession` manages a single (notebook, kernel) pair with reproducibility metadata
 - `jupyter_config.py` - Auto-discovers running Jupyter Server (URL, token, root_dir) from runtime directory or environment variables
 
@@ -484,7 +484,7 @@ This normalization happens transparently at entry points:
 - `jupyter_server>=2.4.0` - Server extension base
 - `jupyterlab>=4.0.0` - Lab integration
 - `jupyter-collaboration` - Real-time collaboration (Contents API returns live Y.js state for MCP↔JupyterLab sync)
-- `mcp` (FastMCP) - MCP server framework
+- `mcp>=2` (`MCPServer`, formerly FastMCP) - MCP server framework
 - Data science stack: `pandas`, `numpy`, `scikit-learn`, `scipy`, `seaborn`, `matplotlib`
 - Testing: `pytest`, `hypothesis`
 

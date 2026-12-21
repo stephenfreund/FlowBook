@@ -61,7 +61,7 @@ dependencies = [
 dynamic = ["version", "description", "authors", "urls", "keywords"]
 
 [project.optional-dependencies]
-mcp = ["jupyter-collaboration", "mcp>=1.2,<2"]  # mcp 2.x removed mcp.server.fastmcp
+mcp = ["jupyter-collaboration", "mcp>=2,<3"]  # mcp 2.x: FastMCP became mcp.server.mcpserver.MCPServer
 nbi = ["notebook-intelligence"]
 
 [project.scripts]
