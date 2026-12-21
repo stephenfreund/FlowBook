@@ -14,6 +14,7 @@ Every tool invocation is recorded in a JSON event log (auto-saved to
 import inspect
 import json
 import os
+import sys
 import time as _time
 from contextlib import asynccontextmanager
 from functools import wraps
@@ -1116,6 +1117,12 @@ def print_log(ctx: Context) -> str:
 
 def main():
     """Entry point for the flowbook_mcp console script."""
+    # stdout is the JSON-RPC channel of the stdio transport: FlowBook's own
+    # log and timing lines (including the timing summary written at exit) go
+    # to stderr instead.
+    from flowbook.util.output import output
+
+    output.set_stream(sys.stderr)
     mcp.run(transport="stdio")
 
 

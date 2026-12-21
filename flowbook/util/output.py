@@ -85,6 +85,7 @@ class Output:
         self.timings: Timings = []
         self.timings_file = timings_file
         self.quiet = 0
+        self.stream = None  # None: sys.__stdout__ (see _get_output_file)
         self._timings_flushed = False  # Prevent double-write
         atexit.register(self._print_timings)
 
@@ -92,13 +93,21 @@ class Output:
         """
         Get the output file handle.
 
-        Returns sys.__stdout__ (the original stdout) so writes bypass any
-        kernel-level sys.stdout replacement and reach the terminal that
-        launched the Jupyter Server. Requires ipykernel's capture_fd_output
-        to be disabled so fd 1 is not piped into IOPub (see the kernel
-        __main__.py modules).
+        Returns the stream set with set_stream(), else sys.__stdout__ (the
+        original stdout) so writes bypass any kernel-level sys.stdout
+        replacement and reach the terminal that launched the Jupyter Server.
+        Requires ipykernel's capture_fd_output to be disabled so fd 1 is not
+        piped into IOPub (see the kernel __main__.py modules).
         """
-        return sys.__stdout__
+        return self.stream if self.stream is not None else sys.__stdout__
+
+    def set_stream(self, stream) -> None:
+        """Send all output to ``stream`` (None restores sys.__stdout__).
+
+        The MCP server uses stderr: over the stdio transport its stdout is
+        the JSON-RPC channel, and any other line there is a protocol error.
+        """
+        self.stream = stream
 
     def set_timings_file(self, timings_file: str):
         self.timings_file = timings_file
