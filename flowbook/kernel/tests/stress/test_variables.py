@@ -503,13 +503,6 @@ def test_class_with_slots_mutation_detected(nb):
 # =============================================================================
 
 
-UNDERSCORE_XFAIL = pytest.mark.xfail(strict=True, reason=(
-    "BUG: is_valid_variable_name drops every name starting with '_' (meant for "
-    "IPython's _, __, _1, _i...), so user variables like `_tmp` are neither "
-    "checkpointed nor diffed: no staleness and no rollback."))
-
-
-@UNDERSCORE_XFAIL
 def test_underscore_variable_is_tracked(nb):
     """Underscore-prefixed names are user variables too: a cell that reads one
     must go stale when its writer reruns."""
@@ -521,7 +514,6 @@ def test_underscore_variable_is_tracked(nb):
     assert "b" in nb.stale()
 
 
-@UNDERSCORE_XFAIL
 def test_underscore_variable_mutation_rolled_back(nb):
     """A rejected cell must not leave a mutated underscore variable behind."""
     nb.cells(a="_buf = [1]", b="_buf.append(2)\nx = x_undefined_name")

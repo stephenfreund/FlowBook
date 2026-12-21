@@ -358,15 +358,20 @@ class TestWalkDataframes:
         assert found["data['train']"] is df2
         assert found["datasets[0]"] is df3
 
-    def test_skips_private_keys(self):
-        """Test that private keys are skipped."""
+    def test_skips_ipython_history_keys(self):
+        """IPython's output history (_3, _, ...) is skipped."""
         df = pd.DataFrame({"a": [1]})
-        namespace = {"_private": df, "public": df}
+        namespace = {"_3": df, "public": df}
 
         found = dict(walk_dataframes(namespace))
         assert len(found) == 1
         assert "public" in found
-        assert "_private" not in found
+        assert "_3" not in found
+
+    def test_underscore_user_variable_is_walked(self):
+        """A leading underscore alone does not hide a user variable."""
+        namespace = {"_private": pd.DataFrame({"a": [1]})}
+        assert "_private" in dict(walk_dataframes(namespace))
 
     def test_skips_modules(self):
         """Test that module entries are skipped."""

@@ -242,20 +242,21 @@ class TestGetTrackingData:
         assert data.reads_before_writes == {"a", "b", "c"}
         assert data.writes == {"x", "y", "z"}
 
-    def test_get_tracking_data_filters_private(self):
-        """get_tracking_data filters private variables."""
-        td = TrackingDict({"_private": 1, "public": 2})
+    def test_get_tracking_data_filters_ipython_bookkeeping(self):
+        """get_tracking_data filters IPython's bookkeeping names but tracks
+        user variables that merely start with an underscore."""
+        td = TrackingDict({"_private": 1, "public": 2, "_i3": "src"})
         td.reset_tracking()
         _ = td["_private"]
         _ = td["public"]
         td["_another_private"] = 3
         td["another_public"] = 4
+        td["_oh"] = {}
 
         data = td.get_tracking_data()
-        # Private vars should be filtered
-        assert "_private" not in data.reads_before_writes
-        assert "_another_private" not in data.writes
-        # Public vars should be included
+        assert "_private" in data.reads_before_writes
+        assert "_another_private" in data.writes
+        assert "_oh" not in data.writes
         assert "public" in data.reads_before_writes
         assert "another_public" in data.writes
 

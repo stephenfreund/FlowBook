@@ -219,13 +219,21 @@ class TestHelperFunctions:
 
     def test_is_valid_variable_name_invalid(self):
         """Test is_valid_variable_name with invalid names."""
-        # Underscore prefix
-        assert is_valid_variable_name("_private") is False
+        # Dunder names and IPython / FlowBook bookkeeping names
         assert is_valid_variable_name("__dunder__") is False
+        for name in ("_", "__", "___", "_7", "_i", "_ii", "_iii", "_i12",
+                     "_ih", "_oh", "_dh", "_exit_code", "_flowbook_checkpoint"):
+            assert is_valid_variable_name(name) is False, name
 
         # System variables
         for sysvar in SYSTEM_VARIABLES:
             assert is_valid_variable_name(sysvar) is False
+
+    def test_underscore_user_variables_are_valid(self):
+        """A leading underscore alone does not make a name internal: `_tmp`
+        is a user variable and must be tracked and rolled back."""
+        for name in ("_tmp", "_private", "_cache", "_x1", "_internal_df", "_i_am"):
+            assert is_valid_variable_name(name) is True, name
 
     def test_is_valid_variable_with_module(self):
         """Test is_valid_variable filters out modules."""
@@ -242,6 +250,7 @@ class TestHelperFunctions:
             "x": 1,
             "y": "hello",
             "_private": 2,
+            "_7": 4,
             "__dunder__": 3,
             "get_ipython": lambda: None,
             "os_module": os,
@@ -253,7 +262,8 @@ class TestHelperFunctions:
 
         assert "x" in filtered
         assert "y" in filtered
-        assert "_private" not in filtered
+        assert "_private" in filtered  # a user variable
+        assert "_7" not in filtered  # IPython output history
         assert "__dunder__" not in filtered
         assert "get_ipython" not in filtered
         assert "os_module" not in filtered
@@ -545,7 +555,8 @@ class TestTypeModels:
             "x": 1,
             "s": "hello",
             "lst": [1, 2, 3],
-            "_private": 99,  # Should be filtered
+            "_private": 99,  # a user variable: included
+            "_4": 99,  # IPython output history: filtered
         }
 
         models = cp.type_models(user_ns)
@@ -553,7 +564,8 @@ class TestTypeModels:
         assert "x" in models
         assert "s" in models
         assert "lst" in models
-        assert "_private" not in models
+        assert "_private" in models
+        assert "_4" not in models
 
     def test_type_models_empty_namespace(self):
         """Test type_models with empty namespace."""

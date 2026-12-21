@@ -899,6 +899,7 @@ Example patterns used:
 from __future__ import annotations
 
 import os
+import re
 import time
 import functools
 import types
@@ -1171,13 +1172,23 @@ def _deep_copy_function(
     return new_func
 
 
+# IPython's bookkeeping names: output history (_, __, ___, _<n>), input
+# history (_i, _ii, _iii, _i<n>, _ih), _oh, _dh and _exit_code.
+_IPYTHON_PRIVATE_NAME = re.compile(r"^(_|__|___|_\d+|_i|_ii|_iii|_i\d+|_ih|_oh|_dh|_exit_code)$")
+
+
 def is_valid_variable_name(name: str) -> bool:
     """
     Check if a variable name should be included in processing.
 
     Filters out:
-    - Names starting with underscore (private/internal)
-    - IPython system variables
+    - IPython system variables and bookkeeping names (``_``, ``_3``, ``_i``,
+      ``_oh``, ...; see _IPYTHON_PRIVATE_NAME)
+    - dunder names (``__name__``, ``__builtins__``, ...)
+    - FlowBook's own names (``_flowbook_*``)
+
+    Other names starting with an underscore (``_tmp``, ``_cache``) are user
+    variables and are tracked, checkpointed and rolled back like any other.
 
     Args:
         name: Variable name to check
@@ -1185,7 +1196,14 @@ def is_valid_variable_name(name: str) -> bool:
     Returns:
         True if the variable should be included, False otherwise
     """
-    return not name.startswith("_") and name not in SYSTEM_VARIABLES
+    if name in SYSTEM_VARIABLES:
+        return False
+    if name.startswith("_"):
+        if name.startswith("__") and name.endswith("__"):
+            return False
+        if name.startswith("_flowbook") or _IPYTHON_PRIVATE_NAME.match(name):
+            return False
+    return True
 
 
 def is_valid_variable(name: str, value: Any) -> bool:

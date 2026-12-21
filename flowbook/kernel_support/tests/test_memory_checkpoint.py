@@ -391,6 +391,7 @@ class TestCheckpointableFiltering:
             '__': 'prev_output',
             'get_ipython': lambda: None,
             '_private': 'private',
+            '_5': 'output history',
         }
 
         saved, removed = cp.save('test', user_ns)
@@ -399,11 +400,13 @@ class TestCheckpointableFiltering:
         assert 'x' in saved
         assert 'y' in saved
 
-        # System variables and private variables should not be saved
+        # System variables and IPython bookkeeping names should not be saved
         assert '_' not in saved
         assert '__' not in saved
         assert 'get_ipython' not in saved
-        assert '_private' not in saved
+        assert '_5' not in saved
+        # A user variable that starts with an underscore is saved
+        assert '_private' in saved
 
     def test_filters_matplotlib_objects(self):
         """Test that matplotlib objects are filtered."""

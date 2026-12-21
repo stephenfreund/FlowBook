@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **780 passed, 13 xfailed**.
+On this branch: **782 passed, 11 xfailed**.
 
 ---
 
@@ -58,7 +58,6 @@ On this branch: **780 passed, 13 xfailed**.
 
 | # | Severity | Finding |
 |---|---|---|
-| 4 | Medium | `_`-prefixed user variables are neither tracked, checkpointed nor rolled back |
 | 5 | Medium | `%who` (any non-allow-listed introspection magic) is rejected with `HistoryReadError` |
 | 6 | Low | Module bindings are not rolled back when a cell *raises* |
 | P1 | Precision | `iloc`/`iat` reads conflict with value writes to *other* columns |
@@ -67,25 +66,6 @@ On this branch: **780 passed, 13 xfailed**.
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
-
-## 4. Underscore-prefixed user variables escape everything (Medium)
-
-**Repro.**
-- Staleness: `@A _tmp = 1`, `@B y = _tmp`. Edit and rerun @A, and @B is not
-  stale.
-- Rollback: `@A _buf = [1]`, then `@B _buf.append(2); 1/0`. After the error,
-  `_buf == [1, 2]`.
-
-**Root cause.** `is_valid_variable_name` (`memory_checkpoint.py:1174`)
-excludes *every* name starting with `_`. The intent is IPython's `_`, `__`,
-`_1`, `_i`, `_oh`, etc., which `tracking._is_ipython_result_var` already
-recognizes precisely.
-
-**Proposed change.** Exclude only IPython bookkeeping names (reuse
-`_is_ipython_result_var`, plus `_ih`/`_oh`/`_dh`/`_exit_code` and FlowBook's
-`_flowbook_*`).
-
-**Tests.** `test_variables.py::test_underscore_variable_*`
 
 ## 5. `%who` is rejected with `HistoryReadError` (Medium, false positive)
 
@@ -192,6 +172,7 @@ not count it for NoReadAndWrite or WriteBeforeRead.
 | 1 | Rollback deleted variables whose class defines `__deepcopy__` | `MemoryCheckpoints.restore` deep-copies the checkpoint before clearing the namespace, so a user `__deepcopy__` can still look up its class | `TestUnusualObjects::test_object_with_custom_deepcopy`, `test_memory_checkpoint.py::test_restore_object_whose_deepcopy_reads_the_namespace` |
 | 2 | `open(path, 'a')` was a write only; append cells compounded on rerun | Opens that keep the contents (`a`, `a+`, `r+`, `O_APPEND`, `O_RDWR` without `O_TRUNC`) record a read before the write; full overlay mode seeds the overlay with the real contents. `logging` opens stay pure writes | `TestFiles::test_append_to_file_is_read_and_write`, `test_virtual_fs.py::TestContentPreservingOpens` |
 | 3 | Class attribute mutation was invisible to the diff and to rollback | The checkpoint snapshots the data attributes of notebook classes (`_snapshot_class_state`); the diff compares them and restore puts them back on the same class object | `test_variables.py::test_class_attribute_*`, `test_memory_checkpoint.py::TestNotebookClassState`, `test_conformance_realkernel.py::test_class_attribute_mutation` (was a strict xfail) |
+| 4 | Underscore-prefixed user variables were never tracked, checkpointed or rolled back | `is_valid_variable_name` excludes only IPython bookkeeping names (`_`, `__`, `___`, `_N`, `_i`, `_ii`, `_iii`, `_iN`, `_ih`/`_oh`/`_dh`, `_exit_code`), dunders and `_flowbook*`; other `_name`s are ordinary variables | `test_variables.py::test_underscore_variable_*`, `test_memory_checkpoint_edge_cases.py::test_underscore_user_variables_are_valid`, `test_column_tracking.py::test_underscore_user_variable_is_walked` |
 
 ---
 
