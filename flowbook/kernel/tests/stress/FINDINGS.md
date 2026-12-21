@@ -51,7 +51,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **790 passed, 8 xfailed**.
+On this branch: **791 passed, 8 xfailed**.
 
 ---
 
@@ -141,6 +141,7 @@ is blocked on it.
 | 5 | `%who` (and other inspector magics) was rejected with `HistoryReadError` | `TrackingDict._check_blocked` blocks history reads (`In`, `Out`, `_3`, ...) only when the lookup comes from the cell's own code, not from IPython's (`_read_by_ipython`); the magic still reads the variables it lists | `TestMagics::test_who_magic_runs_and_reads_the_variables_it_lists`, `test_tracking.py::TestHistoryReadBlock` |
 | 6 | Imports were not rolled back when a cell raised | The error and timeout paths call `rollback_module_bindings` before restoring the checkpoint, as the rejection path already did | `test_variables.py::test_failed_import_rolls_back_and_writes_nothing`, `test_failed_cell_restores_rebound_module` |
 | P3 | The `try: x / except NameError: x = 0` default idiom was rejected (NoReadAndWrite + WriteBeforeRead) | `absent_reads` now covers names looked up while unbound before the cell bound them; NoReadAndWrite does not pair such a `Var(x)` read with the cell's own write, and WriteAboveRead already exempts it. It still counts for NoReadAboveWrite and staleness. A second run reads the bound `x` and is rejected | `test_variables.py::test_try_name_error_default_*`, `test_absent_lookup_then_binding_with_read_of_value_is_rejected_on_rerun`, `test_tracking.py::TestAbsentReads` |
+| (4) | Found while fixing #4: checkpointing a variable bound to a function with unresolvable annotations (`reader = pd.read_csv`) crashed with `NameError` in `get_type_model`. Underscore names made the CSV-downsample patch hit it | `get_type_model` describes such a function without annotations | `TestUnusualObjects::test_function_with_unresolvable_annotations`, `test_extended_types_coverage.py::TestUnresolvableAnnotations`, `test_downsample_csv.py::TestDownsampleCSVKernel::test_patch_works_in_kernel` |
 
 ---
 

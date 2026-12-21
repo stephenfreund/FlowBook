@@ -348,6 +348,15 @@ class TestUnusualObjects:
         nb.run("c").rejected_any(*MUTATION)
         assert nb.value("w.v") == 1
 
+    def test_function_with_unresolvable_annotations(self, nb):
+        """pd.read_csv's annotations name types pandas imports only for type
+        checking; describing it for the checkpoint must not fail the cell."""
+        nb.cells(a="import pandas as pd\nreader = pd.read_csv\n_orig = pd.read_csv",
+                 b="name = reader.__name__ + _orig.__name__")
+        nb.run_all()
+        assert nb.value("name") == "read_csvread_csv"
+        nb.assert_rerun_consistent()
+
     def test_object_with_custom_deepcopy(self, nb):
         src = (
             "import copy\n"

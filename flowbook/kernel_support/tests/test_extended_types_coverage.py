@@ -401,3 +401,23 @@ class TestGetTypeModel:
         """numpy scalar type class."""
         result = get_type_model(np.float64)
         assert "float64" in str(result)
+
+
+class TestUnresolvableAnnotations:
+    """A function whose annotations cannot be resolved must not break
+    checkpointing (a notebook can hold `reader = pd.read_csv`)."""
+
+    def test_pandas_read_csv(self):
+        result = get_type_model(pd.read_csv)
+        assert isinstance(result, FunctionType)
+        assert result.name == "read_csv"
+        assert any(p.name == "filepath_or_buffer" for p in result.parameters)
+
+    def test_forward_reference_to_undefined_name(self):
+        def f(x: "NotDefinedAnywhere") -> "AlsoMissing":  # noqa: F821
+            return x
+        result = get_type_model(f)
+        assert isinstance(result, FunctionType)
+        assert [p.name for p in result.parameters] == ["x"]
+        assert result.parameters[0].annotation is None
+        assert result.return_type is None

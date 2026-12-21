@@ -303,8 +303,17 @@ def get_type_model(obj: Any, _seen: Optional[set] = None) -> TypeModel:
 
     # --- callables ---
     if inspect.isfunction(obj) or inspect.ismethod(obj):
-        sig = inspect.signature(obj)
-        hints = get_type_hints(obj)
+        try:
+            sig = inspect.signature(obj)
+        except (TypeError, ValueError):
+            return FunctionType(kind="Function", name=obj.__name__, parameters=[], return_type=None)
+        try:
+            hints = get_type_hints(obj)
+        except Exception:
+            # Annotations that name types the function's module imports only
+            # for type checking (pd.read_csv's FilePath, ...) cannot be
+            # resolved; describe the parameters without them.
+            hints = {}
         params = []
         for name, param in sig.parameters.items():
             ann = hints.get(name)
