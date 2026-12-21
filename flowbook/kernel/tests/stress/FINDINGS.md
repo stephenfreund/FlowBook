@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **785 passed, 9 xfailed**.
+On this branch: **786 passed, 9 xfailed**.
 
 ---
 
@@ -77,11 +77,31 @@ On this branch: **785 passed, 9 xfailed**.
 
 `submission-v3` records a column-set read for positional access, which is
 right: positions depend on column order. But a value-only write to an
-existing column is a `Col` write, and `Col ▷ Cols` holds. **Proposed:** let
-`Col` writes conflict with `Cols` reads only when the column is added or
-removed, which is already tracked separately as a `Cols` write, or narrow
-`▷` for in-place value writes. Update the ▷ fixture and both
-implementations together.
+existing column is a `Col` write, and `Col ▷ Cols` holds.
+
+**Why this is not fixed yet: the obvious fix is unsound.** The original
+proposal was to drop `Col ▷ Cols` and record `Cols(d)` only for writes that
+add or delete a column. That needs three more changes: drop `Cols ▷ Col` as
+well, have tracked dtype changes also write `Col(d, c)`, and narrow ▷▷
+(otherwise every column-adding cell stales every later one through
+`Cols ▷▷ Cols`). All of that was tried on this branch and reverted, because
+"adds a column" was decided from the *live* frame:
+
+- `@A df = ...`, `@C df['d'] = 0`. Run @A and @C, then run @C again: `d`
+  exists, so the rerun is a value-only write and `W_C` loses `Cols(df)`.
+- Insert `@B n = len(df.columns)` between them. @B sees `d`; a top-down run
+  would not. Today @B is rejected (NoReadAboveWrite via `Col ▷ Cols`); under
+  the fix it would be accepted.
+
+A sound fix has to decide whether a `Col(d, c)` write adds `c` *in a
+top-down run*. It would use the columns `d` had when the cell above created
+it (`NotebookState.frame_columns`, as `_uncovered_column_reads` does for
+reads) and the `Col` writes in between. It also has to re-decide this
+whenever a stored `W_j` is used, because editing the creating cell changes
+the answer. That makes ▷ context-dependent in NoReadAboveWrite,
+NoWriteBelowRead and both staleness rules, so it is a design change rather
+than a matrix edit. `test_column_set_read_above_rerun_column_adder_is_rejected`
+pins the counterexample for whoever takes it on.
 
 **Test.** `test_pandas.py::test_column_read_is_precise_wrt_other_column_write[iloc_col|iloc_cell|iat]`
 
@@ -89,8 +109,9 @@ implementations together.
 
 `r = df.shape[0]` followed by a later `df['b'] = 0.0` is rejected, although
 neither the row count nor the column set changed. `len(df)` and `df.index`
-are precise. **Proposed:** treat a `shape` read like `len` plus a column-set
-read, so only row or column-set changes conflict with it.
+are precise. `df.shape` already records only `Cols(df)` and `Rows(df)`, so
+this is P1 again (`Col ▷ Cols`). It is fixed by the same top-down change and
+is blocked on it.
 
 **Test.** `test_pandas.py::test_row_structure_read_unaffected_by_value_write[nrows]`
 

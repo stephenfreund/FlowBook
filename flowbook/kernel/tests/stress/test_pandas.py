@@ -143,6 +143,21 @@ def test_column_read_is_precise_wrt_other_column_write(nb, read):
     nb.assert_rerun_consistent()
 
 
+def test_column_set_read_above_rerun_column_adder_is_rejected(nb):
+    """Guard for a fix of P1. A cell that adds a column and is then rerun (the
+    column now exists, so the rerun is a value-only write) still adds the
+    column in a top-down run, so a column-set read inserted above it must be
+    rejected. A fix that writes Cols(d) only when the live frame gains a column
+    would accept @B here."""
+    nb.cells(a=SETUP, c="df['d'] = 0")
+    nb.run("a").ok()
+    nb.run("c").ok()
+    nb.run("c").ok()
+    nb.cells(b="n = len(df.columns)")
+    nb.set_order(["a", "b", "c"])
+    nb.run("b").rejected(NRBW)
+
+
 @pytest.mark.parametrize("read", _p(READS_A))
 def test_column_read_conflicts_with_row_drop(nb, read):
     nb.cells(a=SETUP, b=read, c="df.drop(index=[0], inplace=True)")
