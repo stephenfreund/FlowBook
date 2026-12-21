@@ -314,10 +314,7 @@ def test_mutation_api_after_affected_column_reader_rejected(nb, mutation, col):
     assert _fingerprint(nb) == before
 
 
-@pytest.mark.parametrize("mutation,col", _p(MUTATION_APIS, {"reset_index_inplace": (
-    "BUG: df.reset_index(inplace=True) reads the index and writes a new "
-    "'index' column, but the read of the index is not recorded, so rerunning "
-    "the cell is accepted and adds 'level_0', then fails.")}))
+@pytest.mark.parametrize("mutation,col", _p(MUTATION_APIS))
 def test_mutation_api_twice_in_a_row(nb, mutation, col):
     """Rerunning a mutating cell must not compound its effect."""
     nb.cells(a=SETUP, b=mutation)

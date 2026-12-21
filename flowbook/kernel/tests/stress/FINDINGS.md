@@ -1,7 +1,7 @@
 # Rerun-consistency stress suite: findings
 
 This report covers what the end-to-end stress suite in
-`flowbook/kernel/tests/stress/` finds on `submission-v3` (base `fb9ff74`).
+`flowbook/kernel/tests/stress/` finds on `submission-v3` (base `7ed4e5a`).
 Code locations refer to that commit.
 
 Each open finding is encoded as an `xfail(strict=True)` test whose `reason=`
@@ -10,7 +10,7 @@ test **XPASSes and fails the run**, which is the signal to remove the marker
 and keep the test as a regression test.
 
 The suite was first written against `main` (`7f20bd4`) and found 22 issues.
-`submission-v3` fixes 15 of them, and their tests now pass as regression
+`submission-v3` fixes 16 of them, and their tests now pass as regression
 tests; see the end of this report. The only change made outside the tests is
 the removal of the unused `DataFrameProvenance` tracking (see "Provenance
 removal" below).
@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On `submission-v3`: **775 passed, 18 xfailed**.
+On `submission-v3`: **776 passed, 17 xfailed**.
 
 ---
 
@@ -59,12 +59,11 @@ On `submission-v3`: **775 passed, 18 xfailed**.
 | # | Severity | Finding |
 |---|---|---|
 | 1 | **High** | Rollback deletes variables whose class defines `__deepcopy__` (data loss) |
-| 2 | Medium | `df.reset_index(inplace=True)` rerun is accepted and compounds |
-| 3 | Medium | `open(path, 'a')` is a write only; append cells compound on rerun |
-| 4 | Medium | Class attribute mutation is invisible to the diff and to rollback |
-| 5 | Medium | `_`-prefixed user variables are neither tracked, checkpointed nor rolled back |
-| 6 | Medium | `%who` (any non-allow-listed introspection magic) is rejected with `HistoryReadError` |
-| 7 | Low | Module bindings are not rolled back when a cell *raises* |
+| 2 | Medium | `open(path, 'a')` is a write only; append cells compound on rerun |
+| 3 | Medium | Class attribute mutation is invisible to the diff and to rollback |
+| 4 | Medium | `_`-prefixed user variables are neither tracked, checkpointed nor rolled back |
+| 5 | Medium | `%who` (any non-allow-listed introspection magic) is rejected with `HistoryReadError` |
+| 6 | Low | Module bindings are not rolled back when a cell *raises* |
 | P1 | Precision | `iloc`/`iat` reads conflict with value writes to *other* columns |
 | P2 | Precision | `df.shape[0]` conflicts with any in-place column value write |
 | P3 | Precision | The `try: x / except NameError: x = …` default idiom is rejected |
@@ -112,23 +111,7 @@ warning.
 
 **Test.** `test_mutation_aliasing.py::TestUnusualObjects::test_object_with_custom_deepcopy`
 
-## 2. `reset_index(inplace=True)` rerun compounds (Medium)
-
-**Repro.** Run `@B df.reset_index(inplace=True)` twice. The second run is
-accepted and adds `level_0`; a third run raises.
-
-**Root cause.** The inplace wrapper (`_wrap_inplace_structural`,
-`column_tracking.py:1304`) records the row/index/dtype writes. It does not
-record the read of the index that `reset_index` turns into a column. The
-cell therefore never reads what it writes, and NoReadAndWrite cannot fire.
-
-**Proposed change.** In the wrapper, record an index (`Rows`) structural
-read for `reset_index`/`set_index` before calling the original, so the
-non-idempotent rerun is rejected as NoReadAndWrite.
-
-**Test.** `test_pandas.py::test_mutation_api_twice_in_a_row[reset_index_inplace]`
-
-## 3. Append-mode `open` is treated as a pure write (Medium)
+## 2. Append-mode `open` is treated as a pure write (Medium)
 
 **Repro.** `@A` writes `'a'` to `log.txt`; `@B` does
 `open('log.txt','a').write('b')`. Rerunning @B is accepted and the file
@@ -145,7 +128,7 @@ mode, also copy the real file into the overlay before appending.
 
 **Test.** `test_pandas.py::TestFiles::test_append_to_file_is_read_and_write`
 
-## 4. Class attribute mutation is invisible (Medium)
+## 3. Class attribute mutation is invisible (Medium)
 
 **Repro.** `@A class C: n = 0`, then `@B C.n += 1`. @B is accepted on every
 rerun: `C.n` drifts, and rollback cannot undo it.
@@ -162,7 +145,7 @@ rollback with `setattr`.
 
 **Tests.** `test_variables.py::test_class_attribute_*`
 
-## 5. Underscore-prefixed user variables escape everything (Medium)
+## 4. Underscore-prefixed user variables escape everything (Medium)
 
 **Repro.**
 - Staleness: `@A _tmp = 1`, `@B y = _tmp`. Edit and rerun @A, and @B is not
@@ -181,7 +164,7 @@ recognizes precisely.
 
 **Tests.** `test_variables.py::test_underscore_variable_*`
 
-## 6. `%who` is rejected with `HistoryReadError` (Medium, false positive)
+## 5. `%who` is rejected with `HistoryReadError` (Medium, false positive)
 
 **Repro.** `@A x = 1`, then `@B %who`.
 
@@ -195,7 +178,7 @@ output/input history depends on the order cells were run ...
 **Root cause.** `submission-v3` now tracks magic-only cells unless every
 magic is in `_STATE_FREE_MAGICS` (`flowbook_kernel.py:2078`). `%who`, `%whos`
 and `%who_ls` are not in that set. `%who` iterates the user namespace, which
-touches `In`, and `TrackingDict._check_blocked` (`tracking.py:234`) raises.
+touches `In`, and `TrackingDict._check_blocked` (`tracking.py:239`) raises.
 The fix for #14 on `main` (`%time stmt` bypassing enforcement) was right;
 this is a side effect of it.
 
@@ -206,7 +189,7 @@ it for user expressions.
 
 **Test.** `test_checkpoint_special.py::TestMagics::test_pure_magic_cell_skips_enforcement`
 
-## 7. Imports are not rolled back when a cell raises (Low)
+## 6. Imports are not rolled back when a cell raises (Low)
 
 **Repro.** `import math` followed by `import nonexistent_xyz` in one cell.
 After the `ModuleNotFoundError`, `math` is still bound, but no cell recorded
@@ -322,6 +305,7 @@ user attrs.
 | `merge` recorded only its `on` columns | `test_whole_frame_read_conflicts_with_any_column_write[merge]`, `test_column_write_inserted_above_whole_frame_reader[merge]` |
 | `.at`/`.iat` were not column reads | `test_column_read_conflicts_with_later_column_write[at\|iat]`, `test_column_write_inserted_above_column_reader[at\|iat]` |
 | NoReadBeforeWrite ignored File locations | `TestFiles::test_file_read_before_later_writer` |
+| `df.reset_index(inplace=True)` rerun was accepted and compounded |  `test_mutation_api_twice_in_a_row[reset_index_inplace]` |
 | `%time <stmt>` bypassed enforcement | `TestMagics::test_timing_magic_still_enforced[line_time]` |
 | Function hidden state (mutable defaults, closures) was not diffed | `TestAliasing::test_mutation_of_function_default_argument`, `::test_closure_cell_mutation` |
 | `'x' in globals()` was not a read | `test_variables.py::test_membership_test_on_globals_is_a_read` |
@@ -337,6 +321,6 @@ Four tests were adjusted to `submission-v3`'s intended behaviour:
 ## Suggested order of work
 
 1. **#1**: data loss on rollback.
-2. **#6**: a common magic now errors.
-3. **#2, #3, #4, #5**: silent violations of the rerun guarantee.
-4. **#7** and the precision items.
+2. **#5**: a common magic now errors.
+3. **#2, #3, #4**: silent violations of the rerun guarantee.
+4. **#6** and the precision items.
