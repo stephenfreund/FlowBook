@@ -2153,3 +2153,49 @@ class TestRestoreDataIntegrity:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestNotebookClassState:
+    """Notebook classes are checkpointed by reference; their data attributes
+    are snapshotted so the diff sees `C.n += 1` and restore undoes it."""
+
+    def _ns(self, src: str) -> Dict[str, Any]:
+        ns: Dict[str, Any] = {"__name__": "__main__"}
+        exec(src, ns)
+        ns.pop("__builtins__", None)
+        ns.pop("__name__", None)
+        return ns
+
+    def test_class_attribute_change_is_a_difference(self):
+        ns = self._ns("class C:\n    n = 0\n    def m(self): return 1\n")
+        cps = MemoryCheckpoints(sanity_check=False, warn_classes=False)
+        cps.save("pre", ns)
+        assert not MemoryCheckpoint.diff(cps.get("pre"), ns).differences
+        ns["C"].n += 1
+        assert "C" in MemoryCheckpoint.diff(cps.get("pre"), ns).differences
+
+    def test_mutable_class_attribute_mutation_is_a_difference(self):
+        ns = self._ns("class C:\n    items = []\n")
+        cps = MemoryCheckpoints(sanity_check=False, warn_classes=False)
+        cps.save("pre", ns)
+        ns["C"].items.append(1)
+        assert "C" in MemoryCheckpoint.diff(cps.get("pre"), ns).differences
+
+    def test_restore_puts_class_attributes_back(self):
+        ns = self._ns("class C:\n    n = 0\n    items = []\n")
+        cls = ns["C"]
+        cps = MemoryCheckpoints(sanity_check=False, warn_classes=False)
+        cps.save("pre", ns)
+        cls.n = 5
+        cls.items.append(1)
+        cls.added = "x"
+        cps.restore("pre", ns)
+        assert ns["C"] is cls  # same class object: instances keep working
+        assert cls.n == 0 and cls.items == [] and not hasattr(cls, "added")
+
+    def test_methods_and_redefinition_are_not_class_state(self):
+        ns = self._ns("class C:\n    def m(self): return 1\n    @property\n    def p(self): return 2\n")
+        cps = MemoryCheckpoints(sanity_check=False, warn_classes=False)
+        cps.save("pre", ns)
+        ns["C"].m = lambda self: 3  # a function attribute is code, not state
+        assert not MemoryCheckpoint.diff(cps.get("pre"), ns).differences

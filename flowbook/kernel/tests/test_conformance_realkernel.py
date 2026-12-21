@@ -13,8 +13,8 @@ the MCP server would (FlowbookKernelClient: cell_id + cell order per execute,
         run of the notebook (output consistency).
 
 Known limitations are strict xfails (they flag the day they start passing):
-mutable class attributes are not checkpointed, and %diagnostic cells may
-change state that other cells read (excluded from the guarantee, paper §4.6).
+%diagnostic cells may change state that other cells read (excluded from the
+guarantee, paper §4.6).
 State outside the notebook namespace (library-global settings, global RNGs,
 imported modules' globals) is a stated limitation and also a strict xfail.
 """
@@ -274,8 +274,9 @@ def test_state_free_magic_stays_untracked(notebook):
 # Documented exclusions and limitations (strict xfail)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason="limitation: mutable class attributes are not checkpointed")
 def test_class_attribute_mutation(notebook):
+    """Data attributes of notebook classes are snapshotted with the checkpoint,
+    so changing one in a later cell is caught."""
     s = notebook({"A": "class Config:\n    threshold = 0", "B": "print(Config.threshold)",
                   "C": "Config.threshold = 1"})
     s.run("A"); s.run("B"); s.run("C"); s.run("B")
@@ -298,7 +299,7 @@ def test_diagnostic_cell_mutation(notebook):
 # Each scenario runs A, B, C, B. FlowBook accepts every step and ends
 # all-clean, yet the outputs differ from a fresh run: the state lives outside
 # what FlowBook checkpoints (library-global settings, global RNGs, imported
-# modules' globals). These are stated assumptions, like class attributes.
+# modules' globals). These are stated assumptions.
 
 LIMITATIONS = {
     "pandas-option": {

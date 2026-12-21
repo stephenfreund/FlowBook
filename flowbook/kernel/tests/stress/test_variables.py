@@ -442,12 +442,6 @@ def test_class_inheriting_from_notebook_class_reads_base(nb):
     nb.run("b").ok().reads_include("Base")
 
 
-CLASS_MUTATION_XFAIL = pytest.mark.xfail(strict=True, reason=(
-    "BUG: classes are checkpointed by reference, so the diff never sees a "
-    "class attribute change and rollback cannot undo it."))
-
-
-@CLASS_MUTATION_XFAIL
 def test_class_attribute_increment_is_not_rerun_consistent(nb):
     """`C.n += 1` changes C on every rerun."""
     nb.cells(a="class C:\n    n = 0", b="C.n += 1")
@@ -456,7 +450,6 @@ def test_class_attribute_increment_is_not_rerun_consistent(nb):
     assert nb.value("C.n") == 0
 
 
-@CLASS_MUTATION_XFAIL
 def test_class_attribute_set_after_reader(nb):
     nb.cells(a="class C:\n    v = 1", b="y = C.v", c="C.v = 2")
     nb.run("a").ok()

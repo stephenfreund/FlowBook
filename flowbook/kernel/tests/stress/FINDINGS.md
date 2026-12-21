@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **778 passed, 15 xfailed**.
+On this branch: **780 passed, 13 xfailed**.
 
 ---
 
@@ -58,7 +58,6 @@ On this branch: **778 passed, 15 xfailed**.
 
 | # | Severity | Finding |
 |---|---|---|
-| 3 | Medium | Class attribute mutation is invisible to the diff and to rollback |
 | 4 | Medium | `_`-prefixed user variables are neither tracked, checkpointed nor rolled back |
 | 5 | Medium | `%who` (any non-allow-listed introspection magic) is rejected with `HistoryReadError` |
 | 6 | Low | Module bindings are not rolled back when a cell *raises* |
@@ -68,23 +67,6 @@ On this branch: **778 passed, 15 xfailed**.
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
-
-## 3. Class attribute mutation is invisible (Medium)
-
-**Repro.** `@A class C: n = 0`, then `@B C.n += 1`. @B is accepted on every
-rerun: `C.n` drifts, and rollback cannot undo it.
-
-**Root cause.** Classes are checkpointed by reference, and
-`Diff._compare_callable` compares type objects by identity only
-(`diff.py:1969`). `_is_user_defined_class` (`memory_checkpoint.py:2269`)
-identifies them but does not snapshot their `__dict__`. `submission-v3`
-added state diffing for notebook-defined *functions*; classes need the same.
-
-**Proposed change.** For user-defined classes, snapshot the non-callable
-entries of `vars(cls)`, each deep-copied. Diff them, and restore them on
-rollback with `setattr`.
-
-**Tests.** `test_variables.py::test_class_attribute_*`
 
 ## 4. Underscore-prefixed user variables escape everything (Medium)
 
@@ -209,6 +191,7 @@ not count it for NoReadAndWrite or WriteBeforeRead.
 |---|---|---|---|
 | 1 | Rollback deleted variables whose class defines `__deepcopy__` | `MemoryCheckpoints.restore` deep-copies the checkpoint before clearing the namespace, so a user `__deepcopy__` can still look up its class | `TestUnusualObjects::test_object_with_custom_deepcopy`, `test_memory_checkpoint.py::test_restore_object_whose_deepcopy_reads_the_namespace` |
 | 2 | `open(path, 'a')` was a write only; append cells compounded on rerun | Opens that keep the contents (`a`, `a+`, `r+`, `O_APPEND`, `O_RDWR` without `O_TRUNC`) record a read before the write; full overlay mode seeds the overlay with the real contents. `logging` opens stay pure writes | `TestFiles::test_append_to_file_is_read_and_write`, `test_virtual_fs.py::TestContentPreservingOpens` |
+| 3 | Class attribute mutation was invisible to the diff and to rollback | The checkpoint snapshots the data attributes of notebook classes (`_snapshot_class_state`); the diff compares them and restore puts them back on the same class object | `test_variables.py::test_class_attribute_*`, `test_memory_checkpoint.py::TestNotebookClassState`, `test_conformance_realkernel.py::test_class_attribute_mutation` (was a strict xfail) |
 
 ---
 

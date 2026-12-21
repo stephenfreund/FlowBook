@@ -401,7 +401,10 @@ class TestClassDefinitions:
     """Test checkpointing behavior with class definitions."""
 
     def test_class_variable_not_restored(self):
-        """Test that mutable class variables are NOT properly restored (known issue)."""
+        """Class variables of classes defined OUTSIDE the notebook (here: in a
+        test module, so __module__ != "__main__") are not snapshotted and so
+        not restored. Notebook classes are: see TestNotebookClassState in
+        test_memory_checkpoint.py."""
         cp = MemoryCheckpoints()
 
         class Counter:
@@ -414,7 +417,7 @@ class TestClassDefinitions:
 
         cp.restore('test', user_ns)
 
-        # KNOWN ISSUE: Class variable is NOT restored
+        # Not a notebook class: its class variable is not restored
         assert user_ns['Counter'].count == 100  # Still modified!
 
     def test_class_instance_attributes_are_restored(self):

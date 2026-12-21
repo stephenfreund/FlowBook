@@ -30,11 +30,12 @@ violation in themselves.
 
 **What the guarantee covers.** FlowBook checkpoints and diffs the notebook's
 namespace: every variable and everything reachable from it, including the
-default arguments and closure cells of functions defined in the notebook. State
-held elsewhere is assumed not to change between cells, and changes to it go
-undetected:
+default arguments and closure cells of functions defined in the notebook and the
+class attributes of classes defined in the notebook (`Config.threshold = 1`).
+State held elsewhere is assumed not to change between cells, and changes to it
+go undetected:
 
-- mutable class attributes (`Config.threshold = 1`);
+- class attributes of classes imported from modules;
 - library-global settings (`pd.set_option(...)`, `np.set_printoptions(...)`);
 - global random-number generators (`np.random.*`, `random.*` without an
   explicit, seeded generator object) — seed them, or pass a

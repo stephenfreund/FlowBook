@@ -1634,6 +1634,46 @@ def _collect_reachable_ids(obj: Any, visited: Set[int]) -> None:
         pass
 
 
+def _is_notebook_class(v: Any) -> bool:
+    """A class defined in the notebook (``__module__ == "__main__"``)."""
+    return isinstance(v, type) and getattr(v, "__module__", None) == "__main__"
+
+
+def _class_data_attrs(cls: type) -> Dict[str, Any]:
+    """The data attributes a class holds in its own ``__dict__``: class
+    variables such as ``n = 0``. Methods, descriptors (properties,
+    classmethods, staticmethods), nested classes and dunder names are code,
+    not state, and are left out."""
+    out: Dict[str, Any] = {}
+    for k, v in vars(cls).items():
+        if k.startswith("__") and k.endswith("__"):
+            continue
+        if isinstance(v, type) or hasattr(type(v), "__get__"):
+            continue
+        out[k] = v
+    return out
+
+
+def _snapshot_class_state(values: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Deep copies of the data attributes of every notebook class in
+    ``values`` (variable name -> class). Classes themselves are checkpointed by
+    reference (instances and ``isinstance`` depend on their identity), so
+    without this a cell that changes ``C.n`` is invisible to the diff and
+    rollback cannot undo it. An attribute that cannot be copied is skipped."""
+    state: Dict[str, Dict[str, Any]] = {}
+    for name, v in values.items():
+        if not _is_notebook_class(v):
+            continue
+        attrs: Dict[str, Any] = {}
+        for k, a in _class_data_attrs(v).items():
+            try:
+                attrs[k] = deepcopy(a, {})
+            except Exception:
+                continue
+        state[name] = attrs
+    return state
+
+
 class MemoryCheckpoint:
     """
     A snapshot of the kernel's user namespace at a point in time.
@@ -1714,6 +1754,11 @@ class MemoryCheckpoint:
         # restore leaves such a binding alone while it still holds that object
         # (AUDIT-11); set by MemoryCheckpoints.save / save_incremental.
         self._uncopied_ids: Dict[str, int] = {}
+
+        # Data attributes of notebook classes at save time (variable name ->
+        # {attr: deep copy}); see _snapshot_class_state. Set by
+        # MemoryCheckpoints.save / save_incremental.
+        self._class_state: Dict[str, Dict[str, Any]] = {}
 
     def materialized_ns(self, keys: "set[str] | None" = None) -> dict[str, Any]:
         """user_ns plus DataFrame subsets reconstructed from their relations.
@@ -2000,6 +2045,25 @@ class MemoryCheckpoint:
 
         with timer(key="checkpoint_diff:compare", message="[diff] Compare namespaces"):
             result = differ.diff(a_ns, b_ns, keys_to_include)
+
+        # Notebook classes are held by reference, so the comparison above sees
+        # the same object on both sides; compare their data attributes with
+        # the snapshot taken at save time.
+        for var, before in getattr(a, "_class_state", {}).items():
+            if keys_to_include is not None and var not in keys_to_include:
+                continue
+            if var in result.differences:
+                continue
+            cls = b_ns.get(var)
+            if cls is None or cls is not a_ns.get(var):
+                continue  # rebound or deleted: the comparison above reports it
+            if isinstance(b, MemoryCheckpoint):
+                after = getattr(b, "_class_state", {}).get(var, {})
+            else:
+                after = _class_data_attrs(cls)
+            node = differ._compare_values(before, after, var)
+            if node:
+                result.differences[var] = node
 
         return result
 
@@ -2400,15 +2464,15 @@ class MemoryCheckpoints:
         # Warn about user-defined classes if enabled (reuses filtered values)
         if self.warn_classes:
             for var_name, var_value in checkpointable_values.items():
-                if self._is_user_defined_class(var_value):
+                # Notebook classes have their data attributes snapshotted
+                # (_snapshot_class_state); classes imported from elsewhere
+                # are checkpointed by reference only.
+                if self._is_user_defined_class(var_value) and not _is_notebook_class(var_value):
                     log(
-                        f"WARNING: Variable '{var_name}' is a user-defined class ({var_value.__name__})"
+                        f"WARNING: Variable '{var_name}' is a class defined outside the notebook ({var_value.__name__})"
                     )
                     log(
-                        f"         Class variables (mutable class attributes) will NOT be properly restored"
-                    )
-                    log(
-                        f"         Only instance attributes will be checkpointed. See documentation section 8.4"
+                        f"         Its class variables (mutable class attributes) will NOT be checkpointed or restored"
                     )
 
         with timer(key="checkpoint:deep_copy", message="Deep copying user namespace"):
@@ -2495,6 +2559,7 @@ class MemoryCheckpoints:
             self.saved[name]._uncopied_ids = {
                 k: id(user_ns[k]) for k in removed if k in user_ns
             }
+            self.saved[name]._class_state = _snapshot_class_state(checkpointable_values)
 
         if self.sanity_check:
             with timer(key="checkpoint:sanity_check", message="Running sanity check"):
@@ -2652,6 +2717,7 @@ class MemoryCheckpoints:
             self.saved[name]._uncopied_ids = {
                 k: id(user_ns[k]) for k in removed if k in user_ns
             }
+            self.saved[name]._class_state = _snapshot_class_state(checkpointable_values)
 
         if self.sanity_check:
             with timer(key="checkpoint:sanity_check", message="Running sanity check"):
@@ -2805,6 +2871,23 @@ class MemoryCheckpoints:
             restored_vars[k] = cp._cudf_origins.restore_value(k, restored_vars[k])
 
         user_ns.update(restored_vars)
+
+        # Classes come back as the same objects (checkpointed by reference):
+        # put their data attributes back, and drop ones the cell added.
+        for var, attrs in getattr(cp, "_class_state", {}).items():
+            cls = user_ns.get(var)
+            if cls is None or cls is not cp.user_ns.get(var):
+                continue
+            for k in set(_class_data_attrs(cls)) - set(attrs):
+                try:
+                    delattr(cls, k)
+                except (AttributeError, TypeError):
+                    pass
+            for k, v in attrs.items():
+                try:
+                    setattr(cls, k, deepcopy(v, {}))
+                except Exception:
+                    pass
 
         # Reconstruct DataFrame subsets from relations
         if cp._df_subset_relations:
