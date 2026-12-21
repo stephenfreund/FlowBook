@@ -1742,7 +1742,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
                         tracking.file_writes = set(tracking.file_writes or set()) | {"*"}
                         self._shell_cell_warning = True
                 except KeyboardInterrupt:
-                    # Timeout occurred - restore pre-state
+                    # Timeout occurred - restore pre-state. Modules are not
+                    # checkpointed, so undo this execution's imports first.
+                    if isinstance(user_ns, TrackingDict):
+                        rollback_module_bindings(user_ns)
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
                     self._apply_restore_memo()
                     if self._cell_id:
@@ -1755,6 +1758,10 @@ class FlowbookKernel(BaseFlowbookKernel, Magics):
 
                 # If execution had an error, restore pre-state and skip Reproducibility checks
                 if result.get("status") == "error":
+                    # Modules are not checkpointed: undo the imports the failed
+                    # execution made before restoring the rest.
+                    if isinstance(user_ns, TrackingDict):
+                        rollback_module_bindings(user_ns)
                     self._restore_checkpoint(f"{PRE_CHECKPOINT_PREFIX}{self._cell_id}")
                     self._apply_restore_memo()
                     # The recorded output is now a traceback: the cell is STALE

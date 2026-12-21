@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **783 passed, 10 xfailed**.
+On this branch: **785 passed, 9 xfailed**.
 
 ---
 
@@ -58,29 +58,12 @@ On this branch: **783 passed, 10 xfailed**.
 
 | # | Severity | Finding |
 |---|---|---|
-| 6 | Low | Module bindings are not rolled back when a cell *raises* |
 | P1 | Precision | `iloc`/`iat` reads conflict with value writes to *other* columns |
 | P2 | Precision | `df.shape[0]` conflicts with any in-place column value write |
 | P3 | Precision | The `try: x / except NameError: x = …` default idiom is rejected |
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
-
-## 6. Imports are not rolled back when a cell raises (Low)
-
-**Repro.** `import math` followed by `import nonexistent_xyz` in one cell.
-After the `ModuleNotFoundError`, `math` is still bound, but no cell recorded
-writing it.
-
-**Root cause.** The Python-error path (`flowbook_kernel.py:1756`) and the
-timeout path (`:1745`) call `_restore_checkpoint` but not
-`rollback_module_bindings`. Modules are not checkpointed, and only the
-predicate-rejection path undoes them (`:1810`).
-
-**Proposed change.** Call `rollback_module_bindings(user_ns)` on the error
-and timeout paths too.
-
-**Test.** `test_variables.py::test_failed_import_rolls_back_and_writes_nothing`
 
 ---
 
@@ -148,6 +131,7 @@ not count it for NoReadAndWrite or WriteBeforeRead.
 | 3 | Class attribute mutation was invisible to the diff and to rollback | The checkpoint snapshots the data attributes of notebook classes (`_snapshot_class_state`); the diff compares them and restore puts them back on the same class object | `test_variables.py::test_class_attribute_*`, `test_memory_checkpoint.py::TestNotebookClassState`, `test_conformance_realkernel.py::test_class_attribute_mutation` (was a strict xfail) |
 | 4 | Underscore-prefixed user variables were never tracked, checkpointed or rolled back | `is_valid_variable_name` excludes only IPython bookkeeping names (`_`, `__`, `___`, `_N`, `_i`, `_ii`, `_iii`, `_iN`, `_ih`/`_oh`/`_dh`, `_exit_code`), dunders and `_flowbook*`; other `_name`s are ordinary variables | `test_variables.py::test_underscore_variable_*`, `test_memory_checkpoint_edge_cases.py::test_underscore_user_variables_are_valid`, `test_column_tracking.py::test_underscore_user_variable_is_walked` |
 | 5 | `%who` (and other inspector magics) was rejected with `HistoryReadError` | `TrackingDict._check_blocked` blocks history reads (`In`, `Out`, `_3`, ...) only when the lookup comes from the cell's own code, not from IPython's (`_read_by_ipython`); the magic still reads the variables it lists | `TestMagics::test_who_magic_runs_and_reads_the_variables_it_lists`, `test_tracking.py::TestHistoryReadBlock` |
+| 6 | Imports were not rolled back when a cell raised | The error and timeout paths call `rollback_module_bindings` before restoring the checkpoint, as the rejection path already did | `test_variables.py::test_failed_import_rolls_back_and_writes_nothing`, `test_failed_cell_restores_rebound_module` |
 
 ---
 

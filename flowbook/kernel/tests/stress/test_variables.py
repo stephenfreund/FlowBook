@@ -113,13 +113,18 @@ def test_star_import_writes_public_names(nb):
     assert {"pi", "sqrt"} <= r.write_vars
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "BUG: a cell that raises is rolled back with _restore_checkpoint, which "
-    "does not cover modules; rollback_module_bindings only runs on the "
-    "predicate-rejection path, so `math` stays bound after the error."))
 def test_failed_import_rolls_back_and_writes_nothing(nb):
+    # Fixed finding #6: modules are not checkpointed, and the error path did
+    # not undo the cell's imports.
     nb.run("a", "import math\nimport definitely_not_a_module_xyz").python_error("ModuleNotFoundError")
     assert not nb.defined("math")
+
+
+def test_failed_cell_restores_rebound_module(nb):
+    nb.cells(a="import json as m", b="import math as m\n1/0")
+    nb.run("a").ok()
+    nb.run("b").python_error("ZeroDivisionError")
+    assert nb.value("m.__name__") == "json"
 
 
 # =============================================================================
