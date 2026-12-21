@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On `submission-v3`: **776 passed, 17 xfailed**.
+On this branch: **777 passed, 16 xfailed**.
 
 ---
 
@@ -58,7 +58,6 @@ On `submission-v3`: **776 passed, 17 xfailed**.
 
 | # | Severity | Finding |
 |---|---|---|
-| 1 | **High** | Rollback deletes variables whose class defines `__deepcopy__` (data loss) |
 | 2 | Medium | `open(path, 'a')` is a write only; append cells compound on rerun |
 | 3 | Medium | Class attribute mutation is invisible to the diff and to rollback |
 | 4 | Medium | `_`-prefixed user variables are neither tracked, checkpointed nor rolled back |
@@ -70,46 +69,6 @@ On `submission-v3`: **776 passed, 17 xfailed**.
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
-
-## 1. Rollback deletes variables whose class defines `__deepcopy__` (High: data loss)
-
-**Repro.**
-
-```python
-# @A
-class Sticky:
-    def __init__(self): self.items = []
-    def __deepcopy__(self, memo):
-        new = Sticky(); new.items = list(self.items); return new
-s = Sticky()
-# @B
-s.items.append(1)
-```
-
-**Observed.** @B is correctly rejected (`unrecoverable_mutation`). After the
-rollback, `s` **no longer exists**.
-
-**Root cause.** `MemoryCheckpoints.restore` (`memory_checkpoint.py:2761`)
-first deletes every checkpointable variable from `user_ns` (`:2788`),
-including the class `Sticky`, and only then deep-copies the checkpoint
-(`:2792`). The user's `__deepcopy__` looks up `Sticky` in its function
-globals, which is now the emptied namespace, and raises `NameError`. The
-copier treats the object as uncopyable and silently drops `s`.
-
-**Proposed change.** Deep-copy the checkpoint *before* touching the
-namespace, then swap:
-
-```python
-restored_vars, memo, _ = self._deep_copy_user_ns(cp.user_ns)
-for k in to_delete: del user_ns[k]
-user_ns.update(restored_vars)
-```
-
-Never drop a variable during restore. If a value fails to copy, restore the
-checkpoint object itself (the checkpoint is discarded afterwards) and log a
-warning.
-
-**Test.** `test_mutation_aliasing.py::TestUnusualObjects::test_object_with_custom_deepcopy`
 
 ## 2. Append-mode `open` is treated as a pure write (Medium)
 
@@ -259,6 +218,14 @@ not count it for NoReadAndWrite or WriteBeforeRead.
   between the session and a fresh rerun.
 - **L4. A `__deepcopy__` that returns `self`**: the checkpoint aliases the
   live object, so the diff sees no change.
+
+---
+
+## Fixed on this branch
+
+| # | Finding | Fix | Test(s) |
+|---|---|---|---|
+| 1 | Rollback deleted variables whose class defines `__deepcopy__` | `MemoryCheckpoints.restore` deep-copies the checkpoint before clearing the namespace, so a user `__deepcopy__` can still look up its class | `TestUnusualObjects::test_object_with_custom_deepcopy`, `test_memory_checkpoint.py::test_restore_object_whose_deepcopy_reads_the_namespace` |
 
 ---
 

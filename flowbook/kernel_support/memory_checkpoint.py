@@ -2775,6 +2775,16 @@ class MemoryCheckpoints:
             KeyError: If checkpoint name doesn't exist
         """
         cp = self.saved[name]
+
+        # Deep copy the checkpoint before restoring to keep the checkpoint pristine
+        # This ensures that modifications to restored variables don't affect the checkpoint.
+        # Copy BEFORE clearing the namespace: a user-defined __deepcopy__ runs
+        # with the notebook namespace as its globals and may look up names
+        # (its own class, helpers) that the clearing below would remove. Copying
+        # after the clear made such a copy raise, and the variable was dropped
+        # as uncopyable: the rollback deleted it.
+        restored_vars, memo, _ = self._deep_copy_user_ns(cp.user_ns)
+
         checkpointable_vars = self.checkpointable_vars(user_ns)
 
         # Keep bindings that could not be copied when the checkpoint was taken
@@ -2786,10 +2796,6 @@ class MemoryCheckpoints:
             if k in uncopied and uncopied[k] == id(v) and k not in cp.user_ns:
                 continue
             del user_ns[k]
-
-        # Deep copy the checkpoint before restoring to keep the checkpoint pristine
-        # This ensures that modifications to restored variables don't affect the checkpoint
-        restored_vars, memo, _ = self._deep_copy_user_ns(cp.user_ns)
 
         # Expose memo for StableIdMap transfer (see loc_ids.py)
         self._last_memo = memo

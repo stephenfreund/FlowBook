@@ -1792,6 +1792,33 @@ class TestRestoreReliability:
         assert set(user_ns.keys()) == {'original'}
         assert user_ns['original'] == 42
 
+    def test_restore_object_whose_deepcopy_reads_the_namespace(self):
+        """A user __deepcopy__ that looks up its class in the notebook
+        namespace must still work during restore. Restore used to clear the
+        namespace first, so the lookup raised and the variable was dropped."""
+        cp = MemoryCheckpoints(sanity_check=False, warn_classes=False)
+        user_ns: Dict[str, Any] = {}
+        exec(
+            "class Sticky:\n"
+            "    def __init__(self):\n"
+            "        self.items = []\n"
+            "    def __deepcopy__(self, memo):\n"
+            "        new = Sticky()\n"
+            "        new.items = list(self.items)\n"
+            "        return new\n"
+            "s = Sticky()\n",
+            user_ns,
+        )
+        user_ns.pop('__builtins__', None)
+        cp.save('test', user_ns)
+
+        user_ns['s'].items.append(1)
+        cp.restore('test', user_ns)
+
+        assert 's' in user_ns, "restore dropped `s`"
+        assert user_ns['s'].items == []
+        assert type(user_ns['s']) is user_ns['Sticky']
+
     def test_restore_with_deleted_variables(self):
         """Test that deleted variables are restored."""
         cp = MemoryCheckpoints()

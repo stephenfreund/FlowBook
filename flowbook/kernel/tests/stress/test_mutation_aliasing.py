@@ -348,10 +348,6 @@ class TestUnusualObjects:
         nb.run("c").rejected_any(*MUTATION)
         assert nb.value("w.v") == 1
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: rolling back a rejected cell that mutated an object with a "
-        "user-defined __deepcopy__ deletes the variable from the namespace "
-        "(data loss) instead of restoring the checkpoint copy."))
     def test_object_with_custom_deepcopy(self, nb):
         src = (
             "import copy\n"
