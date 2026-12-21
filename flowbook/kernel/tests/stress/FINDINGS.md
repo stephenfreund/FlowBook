@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **777 passed, 16 xfailed**.
+On this branch: **778 passed, 15 xfailed**.
 
 ---
 
@@ -58,7 +58,6 @@ On this branch: **777 passed, 16 xfailed**.
 
 | # | Severity | Finding |
 |---|---|---|
-| 2 | Medium | `open(path, 'a')` is a write only; append cells compound on rerun |
 | 3 | Medium | Class attribute mutation is invisible to the diff and to rollback |
 | 4 | Medium | `_`-prefixed user variables are neither tracked, checkpointed nor rolled back |
 | 5 | Medium | `%who` (any non-allow-listed introspection magic) is rejected with `HistoryReadError` |
@@ -69,23 +68,6 @@ On this branch: **777 passed, 16 xfailed**.
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
-
-## 2. Append-mode `open` is treated as a pure write (Medium)
-
-**Repro.** `@A` writes `'a'` to `log.txt`; `@B` does
-`open('log.txt','a').write('b')`. Rerunning @B is accepted and the file
-becomes `'abb'`.
-
-**Root cause.** The VFS open hooks classify any of `w x a +` as a write and
-record no read (`is_write = any(c in mode for c in "wxa+")`,
-`virtual_fs.py:609` and `:981`). Appending, and `r+`, depend on the
-existing content.
-
-**Proposed change.** For modes containing `a` or `+`, record a file read
-*and* a write, so NoReadAndWrite catches the self-dependency. In overlay
-mode, also copy the real file into the overlay before appending.
-
-**Test.** `test_pandas.py::TestFiles::test_append_to_file_is_read_and_write`
 
 ## 3. Class attribute mutation is invisible (Medium)
 
@@ -226,6 +208,7 @@ not count it for NoReadAndWrite or WriteBeforeRead.
 | # | Finding | Fix | Test(s) |
 |---|---|---|---|
 | 1 | Rollback deleted variables whose class defines `__deepcopy__` | `MemoryCheckpoints.restore` deep-copies the checkpoint before clearing the namespace, so a user `__deepcopy__` can still look up its class | `TestUnusualObjects::test_object_with_custom_deepcopy`, `test_memory_checkpoint.py::test_restore_object_whose_deepcopy_reads_the_namespace` |
+| 2 | `open(path, 'a')` was a write only; append cells compounded on rerun | Opens that keep the contents (`a`, `a+`, `r+`, `O_APPEND`, `O_RDWR` without `O_TRUNC`) record a read before the write; full overlay mode seeds the overlay with the real contents. `logging` opens stay pure writes | `TestFiles::test_append_to_file_is_read_and_write`, `test_virtual_fs.py::TestContentPreservingOpens` |
 
 ---
 

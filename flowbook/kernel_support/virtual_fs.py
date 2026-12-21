@@ -147,6 +147,34 @@ def _is_read_flags(flags: int) -> bool:
     return access in (os.O_RDONLY, os.O_RDWR)
 
 
+def _keeps_contents_flags(flags: int) -> bool:
+    """True if an ``os.open`` with these flags depends on the file's existing
+    contents: it can read them (``O_RDONLY``/``O_RDWR``) or appends to them
+    (``O_APPEND``), and does not truncate them (``O_TRUNC``)."""
+    if flags & os.O_TRUNC:
+        return False
+    return _is_read_flags(flags) or bool(flags & os.O_APPEND)
+
+
+def _mode_keeps_contents(mode: str) -> bool:
+    """True if ``open(path, mode)`` for writing depends on the file's existing
+    contents: append (``a``, ``a+``) adds to them and ``r+`` overwrites them in
+    place. ``w``/``w+`` truncate and ``x`` creates, so those are pure writes."""
+    return "a" in mode or ("r" in mode and "+" in mode)
+
+
+def _opened_by_logging(depth: int = 2) -> bool:
+    """True if the open being intercepted was called from the ``logging``
+    package (``FileHandler`` opens its file in append mode). A log file is an
+    output sink nobody reads back, so its append-open stays a pure write;
+    otherwise ``logging.basicConfig(filename=...)`` would be rejected."""
+    try:
+        frame = sys._getframe(depth)
+    except ValueError:
+        return False
+    return frame.f_globals.get("__name__", "").split(".")[0] == "logging"
+
+
 class VirtualFileSystem:
     """
     Copy-on-write overlay filesystem for notebook file I/O.
@@ -601,22 +629,42 @@ class VirtualFileSystem:
                     os.makedirs = saved_makedirs
                     os.mkdir = saved_mkdir
 
+        def _seed_overlay(abs_path, overlay):
+            """Copy the current contents into the overlay before an open that
+            keeps them (append, r+), so they are not lost."""
+            if _real_exists(overlay) or abs_path in vfs._deleted_paths:
+                return
+            if _real_exists(abs_path):
+                try:
+                    _orig_copy2(abs_path, overlay)
+                except (IsADirectoryError, PermissionError):
+                    pass  # let the real open raise the user-visible error
+
         def patched_open(file, mode="r", *args, **kwargs):
             if isinstance(file, bytes):
                 return _orig_open(file, mode, *args, **kwargs)
             path = str(file)
             abs_path = os.path.abspath(path)
             is_write = any(c in mode for c in "wxa+")
+            # Append / r+ depend on the existing contents: a read, then a
+            # write, so rerunning the cell is a NoReadAndWrite violation.
+            keeps = is_write and _mode_keeps_contents(mode) and not _opened_by_logging()
             if not vfs._should_overlay(abs_path):
+                if keeps:
+                    vfs._track_read(path)
                 if is_write:
                     vfs._track_write(path)
                 else:
                     vfs._track_read(path)
                 return _orig_open(file, mode, *args, **kwargs)
             if is_write:
-                vfs._track_write(path)
+                if keeps:
+                    vfs._track_read(path)
                 overlay = vfs._to_overlay_path(path)
                 _ensure_overlay_dir(overlay)
+                if keeps:
+                    _seed_overlay(abs_path, overlay)
+                vfs._track_write(path)
                 return _orig_open(overlay, mode, *args, **kwargs)
             else:
                 vfs._track_read(path)
@@ -845,7 +893,12 @@ class VirtualFileSystem:
             abs_path = os.path.abspath(str_path)
             is_write = _is_write_flags(flags)
             is_read = _is_read_flags(flags)
+            # Record the read first: a write-capable open that keeps the
+            # contents (O_APPEND, O_RDWR without O_TRUNC) depends on them.
+            keeps = is_write and _keeps_contents_flags(flags)
             if not vfs._should_overlay(abs_path):
+                if keeps:
+                    vfs._track_read(str_path)
                 if is_write:
                     vfs._track_write(str_path)
                 if is_read:
@@ -854,11 +907,15 @@ class VirtualFileSystem:
                 vfs._fd_to_path[fd] = abs_path
                 return fd
             if is_write:
+                if keeps:
+                    vfs._track_read(str_path)
                 vfs._track_write(str_path)
                 if is_read:
                     vfs._track_read(str_path)
                 overlay = vfs._to_overlay_path(str_path)
                 _ensure_overlay_dir(overlay)
+                if keeps:
+                    _seed_overlay(abs_path, overlay)
                 fd = _orig_os_open(overlay, flags, mode, dir_fd=dir_fd)
             else:
                 vfs._track_read(str_path)
@@ -980,6 +1037,9 @@ class VirtualFileSystem:
             path = str(file)
             is_write = any(c in mode for c in "wxa+")
             if is_write:
+                # Append / r+ depend on the existing contents: read, then write.
+                if _mode_keeps_contents(mode) and not _opened_by_logging():
+                    vfs._track_read(path)
                 vfs._track_write(path)
             else:
                 vfs._track_read(path)
@@ -1080,6 +1140,8 @@ class VirtualFileSystem:
                 return _orig_os_open(path, flags, mode, dir_fd=dir_fd)
             str_path = str(path)
             if _is_write_flags(flags):
+                if _keeps_contents_flags(flags):
+                    vfs._track_read(str_path)
                 vfs._track_write(str_path)
             if _is_read_flags(flags):
                 vfs._track_read(str_path)

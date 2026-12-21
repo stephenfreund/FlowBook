@@ -626,10 +626,6 @@ class TestFiles:
         nb.run("b").ok()
         nb.run("a").rejected(NRBW)
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG: open(path, 'a') is recorded as a pure file write; appending "
-        "depends on the existing content, so rerunning the cell compounds "
-        "('abb') and is accepted."))
     def test_append_to_file_is_read_and_write(self, nb):
         nb.cells(a="with open('log.txt', 'w') as f:\n    f.write('a')", b="with open('log.txt', 'a') as f:\n    f.write('b')")
         nb.run("a").ok()

@@ -2432,3 +2432,89 @@ class TestUndoLog:
         vfs.reset_cell_tracking()       # the cell was accepted; next cell
         vfs.undo_cell_writes()
         assert os.path.exists(p)
+
+
+class TestContentPreservingOpens:
+    """Append and r+ depend on the file's existing contents: they are a read
+    and then a write, so a cell that appends is a NoReadAndWrite violation
+    (rerunning it would append again). w/w+ truncate and stay pure writes."""
+
+    @pytest.mark.parametrize("mode", ["a", "a+", "ab", "r+", "rb+"])
+    def test_tracking_only_mode_reads_then_writes(self, vfs, tmpdir, mode):
+        path = os.path.join(tmpdir, "log.txt")
+        with open(path, "w") as f:
+            f.write("a")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        with open(path, mode) as f:
+            pass
+        tracking = vfs.get_cell_file_tracking()
+        assert os.path.abspath(path) in tracking.file_reads_before_writes
+        assert os.path.abspath(path) in tracking.file_writes
+
+    @pytest.mark.parametrize("mode", ["w", "w+", "wb"])
+    def test_truncating_modes_are_pure_writes(self, vfs, tmpdir, mode):
+        path = os.path.join(tmpdir, "out.txt")
+        with open(path, "w") as f:
+            f.write("a")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        with open(path, mode) as f:
+            pass
+        tracking = vfs.get_cell_file_tracking()
+        assert os.path.abspath(path) not in tracking.file_reads_before_writes
+        assert os.path.abspath(path) in tracking.file_writes
+
+    def test_os_open_append_reads_then_writes(self, vfs, tmpdir):
+        path = os.path.join(tmpdir, "log.txt")
+        with open(path, "w") as f:
+            f.write("a")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        os.close(fd)
+        tracking = vfs.get_cell_file_tracking()
+        assert os.path.abspath(path) in tracking.file_reads_before_writes
+
+    def test_os_open_truncate_is_pure_write(self, vfs, tmpdir):
+        path = os.path.join(tmpdir, "out.txt")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        os.close(fd)
+        tracking = vfs.get_cell_file_tracking()
+        assert os.path.abspath(path) not in tracking.file_reads_before_writes
+        assert os.path.abspath(path) in tracking.file_writes
+
+    def test_overlay_mode_append_reads_and_keeps_contents(self, vfs, tmpdir):
+        path = os.path.join(tmpdir, "log.txt")
+        with open(path, "w") as f:
+            f.write("a")
+        vfs.enable()
+        vfs.reset_cell_tracking()
+        with open(path, "a") as f:
+            f.write("b")
+        tracking = vfs.get_cell_file_tracking()
+        assert os.path.abspath(path) in tracking.file_reads_before_writes
+        # The overlay copy starts from the real contents, not empty.
+        with open(path) as f:
+            assert f.read() == "ab"
+        # The real file is untouched until commit.
+        vfs.disable()
+        with open(path) as f:
+            assert f.read() == "a"
+
+    def test_logging_file_handler_append_stays_a_pure_write(self, vfs, tmpdir):
+        """FileHandler opens its log in append mode; a log is an output sink,
+        so setting up logging must not be a NoReadAndWrite violation."""
+        import logging
+        path = os.path.join(tmpdir, "user.log")
+        with open(path, "w") as f:
+            f.write("old\n")
+        vfs.enable_tracking_only()
+        vfs.reset_cell_tracking()
+        handler = logging.FileHandler(path)
+        handler.close()
+        tracking = vfs.get_cell_file_tracking()
+        assert os.path.abspath(path) not in tracking.file_reads_before_writes
+        assert os.path.abspath(path) in tracking.file_writes
