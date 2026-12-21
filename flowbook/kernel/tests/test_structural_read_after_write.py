@@ -269,3 +269,63 @@ class TestAttributeAssignment:
     def test_attribute_assignment_through_alias(self):
         result = _run_after_setup("t.b = t.a + 1", setup=SETUP + "\nt = df")
         assert _nrw_locations(result) == []
+
+
+class TestOtherCellsWriteOfOwnColumn:
+    """Another cell's write of a column c that the reader had itself written
+    before every Cols(d) read does not conflict with that read: the reader's
+    own c is what it saw (locations.wlocs_conflict_rlocs_of_cell). Applies to
+    WriteAboveRead's backward check, NoReadAboveWrite and staleness. Writes of
+    other columns, and Cols(d) writes, still conflict."""
+
+    OWN_THEN_DERIVED = "df['r'] = df['a'] * 2\nsub = df[df['a'] > 1]\nm = sub['r'].mean()"
+    OWN_EXISTING = "df['b'] = df['a'] * 2\nsub = df[df['a'] > 1]\nm = sub['b'].mean()"
+
+    def _below(self, reader, writer):
+        nb = Notebook(["s", "b", "c"])
+        assert not nb.run("s", SETUP).has_errors()
+        assert not nb.run("b", reader).has_errors()
+        return nb.run("c", writer)
+
+    def test_later_write_of_own_column_is_clean(self):
+        # georgekoussa c10/c11: write r, read it through a derived frame; a later cell rewrites r
+        result = self._below(self.OWN_THEN_DERIVED, "df['r'] = df['a'] * 3")
+        assert not result.has_errors(), result.errors
+        assert "b" not in result.stale_cells
+
+    def test_cell_above_adding_other_column_still_stales(self):
+        nb = Notebook(["s", "x", "b"])
+        assert not nb.run("s", SETUP).has_errors()
+        assert not nb.run("b", self.OWN_EXISTING).has_errors()
+        result_x = nb.run("x", "df['z'] = 1")
+        assert "b" in result_x.stale_cells
+
+    def test_later_write_after_head_is_clean(self):
+        result = self._below("df['r'] = 1\nh = df.head()", "df['r'] = 2")
+        assert not result.has_errors(), result.errors
+
+    def test_later_write_of_another_column_still_flagged(self):
+        result = self._below(self.OWN_THEN_DERIVED, "df['a'] = df['a'] + 1")
+        assert any(e.error_type == ErrorType.NO_WRITE_AFTER_READ for e in result.errors)
+
+    def test_later_new_column_still_flagged(self):
+        result = self._below("df['r'] = 1\nh = df.head()", "df['z'] = 2")
+        assert any(e.error_type == ErrorType.NO_WRITE_AFTER_READ for e in result.errors)
+
+    def test_cell_below_writing_own_column_is_not_read_before_write(self):
+        nb = Notebook(["s", "b", "c"])
+        assert not nb.run("s", SETUP).has_errors()
+        # b exists already, so c writes its values only (adding a column is a Cols(d) write)
+        assert not nb.run("c", "df['b'] = 5").has_errors()
+        result = nb.run("b", self.OWN_EXISTING)
+        assert not any(e.error_type == ErrorType.NO_READ_BEFORE_WRITE for e in result.errors), result.errors
+
+    def test_cell_above_writing_own_column_is_no_forward_stale(self):
+        nb = Notebook(["s", "x", "b"])
+        assert not nb.run("s", SETUP).has_errors()
+        assert not nb.run("x", "df['b'] = 5").has_errors()
+        assert not nb.run("b", self.OWN_EXISTING).has_errors()
+        result_x = nb.run("x", "df['b'] = 6")
+        # both cells write df['b'] (write overlap); the read itself gives no reason
+        reasons = result_x.staleness_reasons.get("b", [])
+        assert not [r for r in reasons if r["type"] == "forward_stale"], reasons

@@ -30,7 +30,7 @@ from flowbook.kernel.loc_ids import StableIdMap
 from flowbook.kernel.models import CellStateSnapshot, CellStatus, Reason, ReasonType
 from flowbook.kernel.locations import (
     ReadLoc, ReadLocSet, WriteLoc, WriteLocSet,
-    has_conflict, wlocs_conflict_rlocs, wlocs_conflict_wlocs,
+    has_conflict, wlocs_conflict_rlocs, wlocs_conflict_rlocs_of_cell, wlocs_conflict_wlocs,
     writelocset_var_names, readlocset_var_names,
     tracking_to_readlocset, tracking_to_writelocset,
 )
@@ -399,6 +399,21 @@ class NotebookState:
         """Get TrackingData for a cell, or None if not executed."""
         return self.tracking_data.get(cell_id)
 
+    def own_col_writes(self, cell_id: str) -> Dict[str, Set[str]]:
+        """Columns a cell had written before every Cols(d) read of d
+        (TrackingData.structural_reads_post_col_writes, as recorded)."""
+        t = self.tracking_data.get(cell_id)
+        return (t.structural_reads_post_col_writes or {}) if t is not None else {}
+
+    def writes_conflicting_reads_of(self, writes, cell_id: str, reads=None):
+        """W ▷ R_cell, leaving out Col(d, c) ▷ Cols(d) for the columns the cell
+        had written itself before reading d's column set
+        (locations.wlocs_conflict_rlocs_of_cell). ``reads`` defaults to the
+        cell's recorded read set."""
+        if reads is None:
+            reads = self.reads.get(cell_id, frozenset())
+        return wlocs_conflict_rlocs_of_cell(writes, reads, self.own_col_writes(cell_id))
+
     def get_column_reads(self, cell_id: str) -> Dict[str, Set[str]]:
         """Get column-level reads for a cell {var: {cols}}."""
         tracking = self.tracking_data.get(cell_id)
@@ -471,7 +486,7 @@ class NotebookState:
             later_writes = self.writes.get(later_cell, frozenset())
 
             # ForwardStale: W' ▷ R_j
-            conflicting_writes = wlocs_conflict_rlocs(written_locs, later_reads)
+            conflicting_writes = self.writes_conflicting_reads_of(written_locs, later_cell, later_reads)
             for w in conflicting_writes:
                 self.add_reason(later_cell, Reason(
                     ReasonType.FORWARD_STALE, loc=w.display_name(), cell_id=writer_cell
@@ -519,7 +534,7 @@ class NotebookState:
             for cell_id in self.cell_order[my_position + 1:]:
                 cell_reads = self.reads.get(cell_id, frozenset())
                 cell_writes = self.writes.get(cell_id, frozenset())
-                read_conflicting = wlocs_conflict_rlocs(deleted_writes, cell_reads)
+                read_conflicting = self.writes_conflicting_reads_of(deleted_writes, cell_id, cell_reads)
                 write_conflicting = wlocs_conflict_wlocs(deleted_writes, cell_writes)
 
                 for w in read_conflicting:

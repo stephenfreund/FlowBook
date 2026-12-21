@@ -220,7 +220,14 @@ RecoverableMutation(W, i)  ≝  diff(preᵢ, Σ) ⊆ Wᵢ ∪ ColWᵢ
   clean; `df.head(); df['c'] = 1` and `df['c'] = 1; df.head(); df['d'] = 2` are
   not). Likewise `Cols(d) ▷ Cols(d)` is not counted when `d`'s column set or a
   column dtype changed before every such read. Aliases of `d` get the intersection
-  over the reads they inherit. The read stays in Rᵢ for every other predicate.
+  over the reads they inherit. The read stays in Rᵢ for every other predicate,
+  where only the first exemption carries over: another cell's `Col(d, c)` write
+  does not conflict with a `Cols(d)` read of a cell that had itself written `c`
+  before every such read, since that cell's own `c` is what the read saw
+  (NoReadAboveWrite, NoWriteBelowRead and staleness: `df['r'] = …; df[mask]['r']`
+  above `df['r'] = …` is not a write below a read). `Cols(d)` writes of other
+  cells, and writes of other columns, still conflict
+  (`wlocs_conflict_rlocs_of_cell`).
   Likewise the read of `df.c = v` on an existing column (pandas' lookup, which only
   decides between assigning the column and setting an attribute) is not counted
   while `c` is still a column when the cell ends (`column_membership_reads`): a rerun
@@ -555,8 +562,9 @@ this as follows (`kernel_support/column_tracking.py`, `structural_tracking.py`,
   (or the column set) of `d`, so it counts for staleness and ordering: another
   cell that adds a column to `d` still changes what `df['c'] = 1; df.head()`
   shows. What the cell had written of `d` at every `Cols(d)` read is kept
-  (`structural_reads_post_col_writes`, `structural_reads_post_cols_write`), and
-  only NoReadAndWrite uses it (§3.2, 3.13).
+  (`structural_reads_post_col_writes`, `structural_reads_post_cols_write`).
+  NoReadAndWrite uses both; the predicates between cells and staleness use the
+  first, for `Col(d, c)` writes of other cells (§3.2, 3.13).
 - `d.insert(loc, 'c', v)` reads `c` before writing it (it raises if `c` exists,
   or adds a second copy with `allow_duplicates`): a rerun differs, so on its own it
   is a NoReadAndWrite violation. If `c` is new the read is absent, as above.

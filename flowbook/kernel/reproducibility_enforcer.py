@@ -275,7 +275,7 @@ from flowbook.kernel.change_detector import (
 from flowbook.kernel.locations import (
     ReadLoc, WriteLoc, WriteLocType, WriteLocSet, ReadLocSet, ReadLocType,
     write_conflicts_read,
-    wlocs_conflict_rlocs, wlocs_conflict_wlocs,
+    wlocs_conflict_rlocs, wlocs_conflict_rlocs_of_cell, wlocs_conflict_wlocs,
     write_conflicts_write, write_covers_write,
     get_qualifier, tracking_to_readlocset, tracking_to_writelocset,
     readlocset_to_list, writelocset_to_list,
@@ -812,7 +812,7 @@ class ReproducibilityEnforcer:
                     cell_read_locs = self._notebook_state.reads.get(cell_id, frozenset())
                     cell_write_locs = self._notebook_state.writes.get(cell_id, frozenset())
 
-                    read_conflicting = wlocs_conflict_rlocs(deleted_wlocs, cell_read_locs)
+                    read_conflicting = self._notebook_state.writes_conflicting_reads_of(deleted_wlocs, cell_id, cell_read_locs)
                     write_conflicting = wlocs_conflict_wlocs(deleted_wlocs, cell_write_locs)
 
                     if read_conflicting or write_conflicting:
@@ -1626,7 +1626,7 @@ class ReproducibilityEnforcer:
             if not W_later:
                 continue
 
-            conflicting = wlocs_conflict_rlocs(W_later, R_i)
+            conflicting = wlocs_conflict_rlocs_of_cell(W_later, R_i, tracking.structural_reads_post_col_writes)
             if conflicting:
                 conflicts = sorted(w.display_name() for w in conflicting)
                 reading_alpha = self._cell_id_to_alpha(cell_id)
@@ -1654,7 +1654,8 @@ class ReproducibilityEnforcer:
             return W_stored
         return frozenset(W_stored | changes_to_write_locs(changes, namespace, self._stable_map))
 
-    def _stale_writer_of(self, reads, my_position: int, stale_derived: set, namespace: Optional[dict]):
+    def _stale_writer_of(self, reads, my_position: int, stale_derived: set, namespace: Optional[dict],
+                         own_col_writes=None):
         """For a read set, the first (nearest-above) writer that is stale-derived and is the
         last writer of some read location; a clean writer settles its locations first.
         Returns (writer_cell_id, conflicting read locs) or None."""
@@ -1667,7 +1668,8 @@ class ReproducibilityEnforcer:
             W_earlier = self._writes_of(earlier_cell_id, namespace)
             if not W_earlier:
                 continue
-            hit = {r for r in remaining if wlocs_conflict_rlocs(W_earlier, frozenset([r]))}
+            hit = {r for r in remaining
+                   if wlocs_conflict_rlocs_of_cell(W_earlier, frozenset([r]), own_col_writes)}
             if not hit:
                 continue
             if earlier_cell_id in stale_derived:
@@ -1684,7 +1686,8 @@ class ReproducibilityEnforcer:
             if cid in derived or not self._notebook_state.has_record(cid):
                 continue
             R = self._notebook_state.reads.get(cid) or frozenset()
-            if R and self._stale_writer_of(R, pos, derived, namespace) is not None:
+            if R and self._stale_writer_of(R, pos, derived, namespace,
+                                           self._notebook_state.own_col_writes(cid)) is not None:
                 derived.add(cid)
         return derived
 
@@ -1711,7 +1714,8 @@ class ReproducibilityEnforcer:
         if not self._notebook_state.get_stale_cells():
             return None
         derived = self._stale_derived_cells(my_position, namespace)
-        found = self._stale_writer_of(R_i, my_position, derived, namespace)
+        found = self._stale_writer_of(R_i, my_position, derived, namespace,
+                                      tracking.structural_reads_post_col_writes)
         if found is None:
             return None
         writer, hit = found
@@ -1789,7 +1793,7 @@ class ReproducibilityEnforcer:
             if not R_prior:
                 continue
 
-            conflicting = wlocs_conflict_rlocs(W_i, R_prior)
+            conflicting = self._notebook_state.writes_conflicting_reads_of(W_i, prior_cell_id, R_prior)
             if not conflicting:
                 continue
 
@@ -2158,7 +2162,7 @@ class ReproducibilityEnforcer:
             # Read sets always include Var(x) alongside Col/Attr reads, so
             # variable rebinding is caught by Var(x) ▷ Var(x) = true.
             cell_read_locs = self._notebook_state.reads.get(cell_id, frozenset())
-            conflicting_wlocs = wlocs_conflict_rlocs(change_wlocs, cell_read_locs)
+            conflicting_wlocs = self._notebook_state.writes_conflicting_reads_of(change_wlocs, cell_id, cell_read_locs)
 
             # Write-write overlap: W'_i ▷▷ W_j — direct write-write conflict check.
             # Uses stored WriteLocSet (includes diff-derived Col/Rows/Attr).
@@ -2255,7 +2259,7 @@ class ReproducibilityEnforcer:
             # Read sets always include Var(x) alongside Col/Attr reads, so
             # variable rebinding is caught by Var(x) ▷ Var(x) = true.
             prior_read_locs = self._notebook_state.reads.get(prior_cell_id, frozenset())
-            conflicting_wlocs = wlocs_conflict_rlocs(change_wlocs, prior_read_locs)
+            conflicting_wlocs = self._notebook_state.writes_conflicting_reads_of(change_wlocs, prior_cell_id, prior_read_locs)
 
             if conflicting_wlocs:
                 # Build staleness reasons from conflicting WriteLocs
@@ -2311,7 +2315,7 @@ class ReproducibilityEnforcer:
         for cid in self._cell_order:
             if not state.has_record(cid) or not state.is_clean(cid):
                 continue
-            hit = wlocs_conflict_rlocs(W, state.reads.get(cid, frozenset())) | \
+            hit = state.writes_conflicting_reads_of(W, cid) | \
                 wlocs_conflict_wlocs(W, state.writes.get(cid, frozenset()))
             for w in hit:
                 state.add_reason(cid, Reason(ReasonType.FORWARD_STALE, loc=w.display_name(), cell_id="<no cell>"))

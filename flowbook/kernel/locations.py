@@ -24,7 +24,7 @@ Usage:
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Union
 
 from flowbook.kernel.loc_ids import LocRef, StableIdMap, get_qualifier
 from flowbook.kernel_support.models import TrackingData
@@ -535,6 +535,33 @@ def write_conflicts_write(w1: WriteLoc, w2: WriteLoc) -> bool:
             w1.name == w2.name or FILE_WILDCARD in (w1.name, w2.name))
 
     return False
+
+
+def wlocs_conflict_rlocs_of_cell(
+    writes: WriteLocSet, reads: ReadLocSet, own_col_writes: Optional[Mapping[str, Iterable[str]]],
+) -> WriteLocSet:
+    """
+    W ▷ Rⱼ for the read set of one cell j, leaving out the pairs
+    Col(d, c) ▷ Cols(d) where j had itself written column c of d before every
+    Cols(d) read it made (``own_col_writes``: TrackingData.
+    structural_reads_post_col_writes of j, alias-expanded). Such a read saw j's
+    own c, whose values and membership no other cell's write of c can change,
+    so j does not depend on that write (FORMAL_DEVELOPMENT.md §3.2, 3.13).
+    Cols writes are never left out: another cell adding or removing a column
+    changes what j's read sees.
+    """
+    if not own_col_writes:
+        return wlocs_conflict_rlocs(writes, reads)
+    if not writes or not reads:
+        return frozenset()
+
+    def counted(w: WriteLoc, r: ReadLoc) -> bool:
+        if (r.type == ReadLocType.COLS and w.type == WriteLocType.COL
+                and w.name in own_col_writes.get(r.name, ())):
+            return False
+        return write_conflicts_read(w, r)
+
+    return frozenset(w for w in writes if any(counted(w, r) for r in reads))
 
 
 def wlocs_conflict_wlocs(writes1: WriteLocSet, writes2: WriteLocSet) -> WriteLocSet:
