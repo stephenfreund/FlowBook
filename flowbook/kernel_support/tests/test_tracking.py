@@ -716,3 +716,41 @@ class TestSuspendedContextManager:
         # Verify tracking is re-enabled after both contexts exit
         _ = td["x"]
         assert "x" in td.reads_before_writes
+
+
+class TestHistoryReadBlock:
+    """Reads of IPython's execution-count history (In, Out, _3, ...) are blocked
+    for cell code but not for IPython's own inspector code (%who)."""
+
+    @staticmethod
+    def _td():
+        td = TrackingDict({"x": 1, "In": ["", "x = 1"], "Out": {}, "_3": 5})
+        td.reset_tracking()
+        td.begin_mirror()
+        return td
+
+    def test_cell_code_read_is_blocked(self):
+        from flowbook.kernel_support.tracking import HistoryReadError
+        td = self._td()
+        for name in ("In", "Out", "_3"):
+            with pytest.raises(HistoryReadError):
+                td[name]
+            with pytest.raises(HistoryReadError):
+                td.get(name)
+
+    @pytest.mark.parametrize("module", ["IPython.core.magics.namespace", "IPython"])
+    def test_ipython_code_read_is_allowed(self, module):
+        td = self._td()
+        # Run the lookups as code from an IPython module, as who_ls does.
+        code = compile("[ns[k] for k in list(ns)] + [ns.get('Out')]", "<ipython>", "eval")
+        values = eval(code, {"__name__": module, "ns": td})
+        assert ["", "x = 1"] in values
+        # The variables it lists are reads.
+        assert "x" in td.reads_before_writes
+
+    def test_lookalike_module_is_still_blocked(self):
+        from flowbook.kernel_support.tracking import HistoryReadError
+        td = self._td()
+        code = compile("ns['In']", "<cell>", "eval")
+        with pytest.raises(HistoryReadError):
+            eval(code, {"__name__": "IPythonish", "ns": td})

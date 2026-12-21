@@ -50,7 +50,7 @@ Run with `pytest flowbook/kernel/tests/stress`; it takes about 11 minutes on
 4 cores. `FLOWBOOK_STRESS_POOL` sets how many kernels boot in parallel
 (default 3). `FLOWBOOK_STRESS_KERNEL_LOG=<dir>` keeps each kernel's log.
 
-On this branch: **782 passed, 11 xfailed**.
+On this branch: **783 passed, 10 xfailed**.
 
 ---
 
@@ -58,7 +58,6 @@ On this branch: **782 passed, 11 xfailed**.
 
 | # | Severity | Finding |
 |---|---|---|
-| 5 | Medium | `%who` (any non-allow-listed introspection magic) is rejected with `HistoryReadError` |
 | 6 | Low | Module bindings are not rolled back when a cell *raises* |
 | P1 | Precision | `iloc`/`iat` reads conflict with value writes to *other* columns |
 | P2 | Precision | `df.shape[0]` conflicts with any in-place column value write |
@@ -66,31 +65,6 @@ On this branch: **782 passed, 11 xfailed**.
 | L1–L4 | Limitation | Module attributes, pandas options, global RNG state, `__deepcopy__` returning `self` |
 
 ---
-
-## 5. `%who` is rejected with `HistoryReadError` (Medium, false positive)
-
-**Repro.** `@A x = 1`, then `@B %who`.
-
-**Observed.** @B fails:
-
-```
-HistoryReadError: FlowBook blocked this read of 'In': IPython's numbered
-output/input history depends on the order cells were run ...
-```
-
-**Root cause.** `submission-v3` now tracks magic-only cells unless every
-magic is in `_STATE_FREE_MAGICS` (`flowbook_kernel.py:2078`). `%who`, `%whos`
-and `%who_ls` are not in that set. `%who` iterates the user namespace, which
-touches `In`, and `TrackingDict._check_blocked` (`tracking.py:239`) raises.
-The fix for #14 on `main` (`%time stmt` bypassing enforcement) was right;
-this is a side effect of it.
-
-**Proposed change.** Add the namespace-introspection magics (`who`, `whos`,
-`who_ls`, `env` without assignment, `ls`, `pwd`) to `_STATE_FREE_MAGICS`. Or
-suspend the history-read block while a line magic's own code runs, keeping
-it for user expressions.
-
-**Test.** `test_checkpoint_special.py::TestMagics::test_pure_magic_cell_skips_enforcement`
 
 ## 6. Imports are not rolled back when a cell raises (Low)
 
@@ -173,6 +147,7 @@ not count it for NoReadAndWrite or WriteBeforeRead.
 | 2 | `open(path, 'a')` was a write only; append cells compounded on rerun | Opens that keep the contents (`a`, `a+`, `r+`, `O_APPEND`, `O_RDWR` without `O_TRUNC`) record a read before the write; full overlay mode seeds the overlay with the real contents. `logging` opens stay pure writes | `TestFiles::test_append_to_file_is_read_and_write`, `test_virtual_fs.py::TestContentPreservingOpens` |
 | 3 | Class attribute mutation was invisible to the diff and to rollback | The checkpoint snapshots the data attributes of notebook classes (`_snapshot_class_state`); the diff compares them and restore puts them back on the same class object | `test_variables.py::test_class_attribute_*`, `test_memory_checkpoint.py::TestNotebookClassState`, `test_conformance_realkernel.py::test_class_attribute_mutation` (was a strict xfail) |
 | 4 | Underscore-prefixed user variables were never tracked, checkpointed or rolled back | `is_valid_variable_name` excludes only IPython bookkeeping names (`_`, `__`, `___`, `_N`, `_i`, `_ii`, `_iii`, `_iN`, `_ih`/`_oh`/`_dh`, `_exit_code`), dunders and `_flowbook*`; other `_name`s are ordinary variables | `test_variables.py::test_underscore_variable_*`, `test_memory_checkpoint_edge_cases.py::test_underscore_user_variables_are_valid`, `test_column_tracking.py::test_underscore_user_variable_is_walked` |
+| 5 | `%who` (and other inspector magics) was rejected with `HistoryReadError` | `TrackingDict._check_blocked` blocks history reads (`In`, `Out`, `_3`, ...) only when the lookup comes from the cell's own code, not from IPython's (`_read_by_ipython`); the magic still reads the variables it lists | `TestMagics::test_who_magic_runs_and_reads_the_variables_it_lists`, `test_tracking.py::TestHistoryReadBlock` |
 
 ---
 

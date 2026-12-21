@@ -251,14 +251,16 @@ class TestMagics:
         nb.run_all()
         assert nb.value("x") == 2
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG (false positive): `%who` is not on the state-free magic list, so "
-        "the cell is tracked; %who walks the namespace, touches IPython's `In` "
-        "and is rejected with HistoryReadError, although it changes nothing."))
-    def test_pure_magic_cell_skips_enforcement(self, nb):
+    def test_who_magic_runs_and_reads_the_variables_it_lists(self, nb):
+        # Fixed finding #5: %who scans every key, IPython's `In` included,
+        # and used to be rejected with HistoryReadError.
         nb.cells(a="x = 1", b="%who")
-        nb.run_all()
+        nb.run("a").ok()
+        assert "x" in nb.run("b").ok().read_vars
         assert nb.stale() == []
+        nb.edit("a", "x = 2")
+        nb.run("a").ok()
+        assert "b" in nb.stale()
 
 
 # =============================================================================

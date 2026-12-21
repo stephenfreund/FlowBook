@@ -47,6 +47,7 @@ from typing import Any, Dict, Generator, Optional, Set
 import builtins
 import os
 import re
+import sys
 import types
 import pandas as pd
 
@@ -118,6 +119,17 @@ _HISTORY_NAME = re.compile(r"^(_\d+|_i\d+|_i|_ii|_iii|_ih|_oh|In|Out)$")
 
 class HistoryReadError(NameError):
     """A cell read IPython's execution-count history (`_3`, `Out`, `In`, ...)."""
+
+
+def _read_by_ipython(depth: int) -> bool:
+    """True if the frame ``depth`` levels above the caller runs IPython's own
+    code (e.g. ``%who`` scanning the namespace), not the cell's."""
+    try:
+        frame = sys._getframe(depth + 1)
+    except ValueError:
+        return False
+    name = frame.f_globals.get("__name__") or ""
+    return name == "IPython" or name.startswith("IPython.")
 
 
 _UNBOUND = object()  # sentinel: the name had no binding before this cell
@@ -235,7 +247,13 @@ class TrackingDict(dict):
         """Raise if key is read-blocked as uncopyable or is execution-count
         history (tracking enabled)."""
         if (self._tracking_enabled and self._mirror_depth and isinstance(key, str)
-                and _HISTORY_NAME.match(key)):
+                and _HISTORY_NAME.match(key)
+                # IPython's inspector magics (%who, %whos, %who_ls) read every
+                # key, In and Out included, to list the user's variables. The
+                # history value never reaches the cell, so only reads by the
+                # cell's own code are blocked. Frames: 0 = this method,
+                # 1 = __getitem__/get, 2 = the code doing the lookup.
+                and not _read_by_ipython(2)):
             raise HistoryReadError(
                 f"FlowBook blocked this read of '{key}': IPython's numbered "
                 f"output/input history depends on the order cells were run, so a "
